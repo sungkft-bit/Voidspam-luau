@@ -1,0 +1,2458 @@
+-- OMNI TP MENU - BẢN CÀI ĐẶT (chạy MỘT lần)
+-- Tự lưu menu vào workspace/OmniTPMenu.lua rồi chạy luôn.
+-- Sau đó Auto Execute tự tìm thấy file này, vào map khác menu vẫn tự chạy lại.
+local SRC = [==[
+--!strict
+--!optimize 2
+-- OMNI TP MENU (v6 - Void Spam v2)
+-- Đặt LocalScript này trong: StarterPlayer > StarterPlayerScripts
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService = game:GetService("HttpService")
+local GuiService = game:GetService("GuiService")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- Nếu script đã chạy trước đó (autoexec + queue_on_teleport, hoặc chạy lại tay) thì gỡ bản cũ trước
+do
+	local g: any = _G
+	if type(g.OmniTPMenu_Destroy) == "function" then
+		pcall(g.OmniTPMenu_Destroy)
+	end
+end
+
+--------------------------------------------------------------------
+-- CẤU HÌNH & TRẠNG THÁI
+--------------------------------------------------------------------
+local DEFAULT_DELAY = 0.001
+local DEFAULT_DISTANCE = 2.5
+local MAX_DELAY = 0.2
+local MAX_DISTANCE = 20
+local viewport = workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize or Vector2.new(1280, 720)
+local IS_TOUCH_LAYOUT = UserInputService.TouchEnabled and not UserInputService.MouseEnabled
+local MAIN_WIDTH = if IS_TOUCH_LAYOUT then math.max(220, math.min(320, viewport.X - 24)) else 220
+local SUB_WIDTH = if IS_TOUCH_LAYOUT then MAIN_WIDTH else 165
+local PANEL_HEIGHT = math.max(260, math.min(620, viewport.Y - 72))
+local SEL_SIZE = 125
+local HITBOX_SCALE = 0.3 -- tỉ lệ thu nhỏ hitbox (0.05 = gần như gộp hết thành 1 điểm, 1 = bình thường)
+local BG_IMAGE_TRANSPARENCY = 0.55 -- độ mờ ảnh nền menu chính
+local BTN_IMAGE_TRANSPARENCY = 0.5 -- độ mờ ảnh trên nút bấm
+local SAVE_FILE = "OmniTPMenu_Settings.json"
+-- AUTO EXECUTE (tự chạy lại sau khi teleport / đổi map) cần script có sẵn dưới dạng file/link.
+-- Cách dễ nhất: chạy bản "OmniTPMenu_install" MỘT lần, nó tự tạo file SCRIPT_FILE trong workspace.
+-- Hoặc thủ công:
+--  (1) lưu script này vào thư mục workspace của executor với tên SCRIPT_FILE, hoặc
+--  (2) điền link raw của script vào SCRIPT_URL (ưu tiên hơn file).
+local SCRIPT_FILE = "OmniTPMenu.lua"
+local SCRIPT_URL = ""
+local DEFAULT_MENU_POS = UDim2.new(0, 200, 0.2, 0) -- vị trí mặc định của menu
+
+local COLORS = {
+	bg = Color3.fromRGB(25, 25, 25),
+	bgMulti = Color3.fromRGB(15, 45, 45),
+	panel = Color3.fromRGB(30, 30, 30),
+	field = Color3.fromRGB(45, 45, 45),
+	track = Color3.fromRGB(50, 50, 50),
+	neutral = Color3.fromRGB(40, 40, 40),
+	on = Color3.fromRGB(50, 180, 50),
+	off = Color3.fromRGB(200, 50, 50),
+	blue = Color3.fromRGB(0, 120, 250),
+	behind = Color3.fromRGB(70, 40, 120),
+	front = Color3.fromRGB(150, 40, 70),
+	multiOn = Color3.fromRGB(0, 160, 140),
+	keyIdle = Color3.fromRGB(40, 60, 90),
+	keyWait = Color3.fromRGB(120, 80, 20),
+	keySet = Color3.fromRGB(30, 90, 40),
+	reset = Color3.fromRGB(120, 80, 0),
+	danger = Color3.fromRGB(150, 0, 0),
+	green = Color3.fromRGB(0, 255, 150),
+	cyan = Color3.fromRGB(0, 200, 255),
+	pink = Color3.fromRGB(255, 0, 100),
+	yellow = Color3.fromRGB(255, 200, 0),
+	white = Color3.new(1, 1, 1),
+	grey = Color3.fromRGB(150, 150, 150),
+}
+
+local state = {
+	looping = false,
+	multi = false,
+	ragdoll = false,
+	voidBait = false,
+	voidBase = nil :: CFrame?, -- vị trí thật để quay lại
+	voidKey = nil :: Enum.KeyCode?, -- phím bật/tắt Void Spam
+	aim = false, -- Aim đang bật
+	hitbox = false, -- thu nhỏ hitbox nhân vật của mình
+	spectate = false, -- camera đi theo người chơi bị chọn
+	lastTarget = nil :: Player?, -- mục tiêu vừa được TP tới gần nhất
+	binding = nil :: string?, -- "pin" | "stop" | nil
+	pinKey = nil :: Enum.KeyCode?,
+	stopKey = nil :: Enum.KeyCode?,
+	position = "Behind", -- "Behind" | "Front"
+	delay = DEFAULT_DELAY,
+	distance = DEFAULT_DISTANCE,
+	selected = {} :: { Player },
+	pinTarget = nil :: Player?,
+	imageId = "", -- ảnh icon Menu khi ẩn
+	bgId = "", -- ảnh nền menu chính
+	btnImgId = "", -- ảnh trên các nút bấm
+	soundId = "", -- sound khi bấm LMB
+	selVisible = true,
+}
+
+-- Quản lý kết nối để dọn sạch khi xóa menu
+local connections: { RBXScriptConnection } = {}
+local function connect(signal: RBXScriptSignal, fn: (...any) -> ()): RBXScriptConnection
+	local c = signal:Connect(fn)
+	table.insert(connections, c)
+	return c
+end
+
+--------------------------------------------------------------------
+-- LƯU / TẢI CÀI ĐẶT
+--------------------------------------------------------------------
+local fileEnv: any = getfenv()
+
+local function loadSettings(): { [string]: any }
+	local data: any = nil
+	local readfile: any, isfile: any = fileEnv.readfile, fileEnv.isfile
+	if readfile and isfile then
+		local ok, res = pcall(function()
+			if isfile(SAVE_FILE) then
+				return HttpService:JSONDecode(readfile(SAVE_FILE))
+			end
+			return nil
+		end)
+		if ok then data = res end
+	end
+	if type(data) ~= "table" then
+		local g: any = _G
+		data = g.OmniTPSettings
+	end
+	if type(data) == "table" then return data end
+	return {}
+end
+
+local saved = loadSettings()
+
+local function savedNumber(v: any, default: number, min: number, max: number): number
+	if type(v) == "number" then return math.clamp(v, min, max) end
+	return default
+end
+
+local function keyFromName(n: any): Enum.KeyCode?
+	if type(n) ~= "string" then return nil end
+	local ok, k = pcall(function() return (Enum.KeyCode :: any)[n] end)
+	if ok and typeof(k) == "EnumItem" then return k end
+	return nil
+end
+
+local settingsReady = false
+local saveSettings: () -> () = function() end -- gán lại ở dưới khi đã có UI
+
+--------------------------------------------------------------------
+-- HÀM TẠO UI
+--------------------------------------------------------------------
+local function create(class: string, props: { [string]: any }, parent: Instance?): any
+	local obj = Instance.new(class)
+	for k, v in pairs(props) do
+		(obj :: any)[k] = v
+	end
+	obj.Parent = parent
+	return obj
+end
+
+local function corner(obj: Instance, radius: number?)
+	create("UICorner", { CornerRadius = UDim.new(0, radius or 6) }, obj)
+end
+
+local function makeLabel(parent: Instance, text: string, order: number?, color: Color3?): TextLabel
+	return create("TextLabel", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, 20),
+		Text = text,
+		TextColor3 = color or COLORS.white,
+		Font = Enum.Font.GothamBold,
+		TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextWrapped = true,
+		LayoutOrder = order or 0,
+	}, parent)
+end
+
+local function makeButton(parent: Instance, text: string, color: Color3, order: number?, height: number?): TextButton
+	local b = create("TextButton", {
+		Size = UDim2.new(1, 0, 0, height or 32),
+		BackgroundColor3 = color,
+		Text = text,
+		TextColor3 = COLORS.white,
+		Font = Enum.Font.GothamBold,
+		TextSize = 13,
+		LayoutOrder = order or 0,
+	}, parent)
+	corner(b)
+	return b
+end
+
+local function makeRow(parent: Instance, order: number, height: number): Frame
+	return create("Frame", {
+		BackgroundTransparency = 1,
+		Size = UDim2.new(1, 0, 0, height),
+		LayoutOrder = order,
+	}, parent)
+end
+
+local function makeTextBox(parent: Instance, placeholder: string, order: number): TextBox
+	local b = create("TextBox", {
+		Size = UDim2.new(1, 0, 0, 30),
+		BackgroundColor3 = COLORS.field,
+		Text = "", PlaceholderText = placeholder,
+		TextColor3 = COLORS.white, PlaceholderColor3 = COLORS.grey,
+		Font = Enum.Font.Gotham, TextSize = 12,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		ClearTextOnFocus = false, LayoutOrder = order,
+	}, parent)
+	corner(b)
+	create("UIPadding", { PaddingLeft = UDim.new(0, 6), PaddingRight = UDim.new(0, 6) }, b)
+	return b
+end
+
+-- Lấy ID từ số thuần, "rbxassetid://123" hoặc link create.roblox.com/store/asset/123/...
+local function extractId(text: string): string?
+	return text:match("%d%d%d+")
+end
+
+-- SỬA LỖI ẢNH: ID lấy từ Roblox thường là ID của Decal, nếu dùng "rbxassetid://"
+-- thì ImageLabel không hiện gì. "rbxthumb" hiển thị được cả ID Decal lẫn ID Image.
+local function imageUrl(id: string): string
+	return string.format("rbxthumb://type=Asset&id=%s&w=420&h=420", id)
+end
+
+--------------------------------------------------------------------
+-- GUI GỐC
+--------------------------------------------------------------------
+local gui = create("ScreenGui", {
+	Name = "OmniTPMenu",
+	ResetOnSpawn = false,
+	DisplayOrder = 999999,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, playerGui)
+
+local function styleBox(frame: GuiObject, bg: Color3)
+	frame.BackgroundColor3 = bg
+	corner(frame, 10)
+	create("UIPadding", {
+		PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 6),
+		PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8),
+	}, frame)
+	create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, frame)
+end
+
+-- Menu chính có vùng cuộn: desktop giữ kích thước cũ, mobile giới hạn chiều cao theo màn hình.
+-- Ảnh nền được tách thành lớp riêng để không bị UIListLayout đưa vào luồng cuộn.
+local mainBg = create("ImageLabel", {
+	Size = UDim2.new(0, MAIN_WIDTH, 0, PANEL_HEIGHT),
+	Position = DEFAULT_MENU_POS,
+	BackgroundColor3 = COLORS.bg,
+	Image = "",
+	ImageTransparency = BG_IMAGE_TRANSPARENCY,
+	ScaleType = Enum.ScaleType.Crop,
+	BorderSizePixel = 0,
+	ZIndex = 0,
+}, gui)
+corner(mainBg, 10)
+local main = create("ScrollingFrame", {
+	Size = UDim2.new(0, MAIN_WIDTH, 0, PANEL_HEIGHT),
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollingDirection = Enum.ScrollingDirection.Y,
+	ScrollBarThickness = if IS_TOUCH_LAYOUT then 5 else 4,
+	ScrollBarImageColor3 = COLORS.cyan,
+	Position = DEFAULT_MENU_POS,
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	Active = true,
+	ZIndex = 1,
+}, gui)
+styleBox(main, COLORS.bg)
+
+-- Panel cài đặt cũng cuộn độc lập để không tràn màn hình điện thoại.
+local sub = create("ScrollingFrame", {
+	Size = UDim2.new(0, SUB_WIDTH, 0, PANEL_HEIGHT),
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollingDirection = Enum.ScrollingDirection.Y,
+	ScrollBarThickness = if IS_TOUCH_LAYOUT then 5 else 4,
+	ScrollBarImageColor3 = COLORS.cyan,
+	Visible = false,
+	Active = true,
+	BorderSizePixel = 0,
+}, gui)
+styleBox(sub, COLORS.panel)
+
+-- Ô vuông nhỏ bên trái: danh sách đã chọn
+local selPanel = create("Frame", {
+	Size = UDim2.fromOffset(SEL_SIZE, SEL_SIZE),
+	Active = true,
+}, gui)
+styleBox(selPanel, COLORS.panel)
+
+local selTitle = makeLabel(selPanel, "ĐÃ CHỌN (0)", 0, COLORS.cyan)
+selTitle.TextSize = 12
+local selList = create("ScrollingFrame", {
+	BackgroundTransparency = 1, BorderSizePixel = 0,
+	Size = UDim2.new(1, 0, 0, 65),
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollBarThickness = 3,
+	LayoutOrder = 1,
+}, selPanel)
+create("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, selList)
+local clearSelBtn = makeButton(selPanel, "BỎ CHỌN HẾT", COLORS.reset, 2, 22)
+clearSelBtn.TextSize = 11
+
+-- Icon Menu khi ẩn: hình tròn
+local openButton = create("TextButton", {
+	Size = UDim2.fromOffset(44, 44),
+	BackgroundColor3 = COLORS.bg,
+	Text = "MENU",
+	TextColor3 = COLORS.white,
+	Font = Enum.Font.GothamBold,
+	TextSize = 11,
+	Visible = false,
+	ClipsDescendants = true,
+}, gui)
+create("UICorner", { CornerRadius = UDim.new(0.5, 0) }, openButton)
+create("UIStroke", { Color = COLORS.cyan, Thickness = 2 }, openButton)
+local openImage = create("ImageLabel", {
+	Size = UDim2.new(1, 0, 1, 0),
+	BackgroundTransparency = 1,
+	ScaleType = Enum.ScaleType.Crop,
+	Visible = false,
+	ZIndex = 2,
+}, openButton)
+create("UICorner", { CornerRadius = UDim.new(0.5, 0) }, openImage)
+
+-- Âm thanh khi bấm chuột trái
+local clickSound = create("Sound", { Name = "ClickSound", Volume = 1 }, gui)
+
+-- Các panel phụ luôn bám theo menu chính
+local function syncPanels()
+	local p = main.Position
+	mainBg.Position = p
+	mainBg.Size = main.Size
+	if IS_TOUCH_LAYOUT then
+		-- Trên mobile, panel phụ mở ngay dưới menu chính thay vì nằm ngoài mép màn hình.
+		sub.Position = UDim2.new(p.X.Scale, p.X.Offset, p.Y.Scale, p.Y.Offset + PANEL_HEIGHT + 8)
+	else
+		sub.Position = UDim2.new(p.X.Scale, p.X.Offset + MAIN_WIDTH + 10, p.Y.Scale, p.Y.Offset)
+	end
+	selPanel.Position = UDim2.new(p.X.Scale, p.X.Offset - SEL_SIZE - 10, p.Y.Scale, p.Y.Offset)
+end
+syncPanels()
+
+-- Kéo thả (chuột + cảm ứng). Trả về hàm cho biết vừa rồi có kéo hay chỉ bấm.
+local function makeDraggable(handle: GuiObject, target: GuiObject, onMove: (() -> ())?, onEnd: (() -> ())?): () -> boolean
+	local dragging, moved = false, false
+	local dragStart, startPos = Vector3.zero, target.Position
+	connect(handle.InputBegan, function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging, moved, dragStart, startPos = true, false, input.Position, target.Position
+		end
+	end)
+	connect(UserInputService.InputChanged, function(input: InputObject)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - dragStart
+			if d.Magnitude > 4 then moved = true end
+			target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			if onMove then onMove() end
+		end
+	end)
+	connect(UserInputService.InputEnded, function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			if dragging then
+				dragging = false
+				if onEnd then onEnd() end
+			end
+		end
+	end)
+	return function() return moved end
+end
+
+--------------------------------------------------------------------
+-- HEADER
+--------------------------------------------------------------------
+local header = makeRow(main, 0, 22)
+local title = makeLabel(header, "OMNI TP MENU")
+title.Size = UDim2.new(1, -88, 1, 0)
+
+local selBtn = create("TextButton", {
+	Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, -80, 0, 1),
+	BackgroundColor3 = COLORS.multiOn, Text = "☰", TextColor3 = COLORS.white,
+	Font = Enum.Font.GothamBold, TextSize = 13,
+}, header)
+corner(selBtn)
+
+local optionsBtn = create("TextButton", {
+	Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, -52, 0, 1),
+	BackgroundColor3 = COLORS.track, Text = "...", TextColor3 = COLORS.white,
+	Font = Enum.Font.GothamBold, TextSize = 13,
+}, header)
+corner(optionsBtn)
+
+local minimizeBtn = create("TextButton", {
+	Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, -24, 0, 1),
+	BackgroundColor3 = COLORS.track, Text = "_", TextColor3 = COLORS.white,
+	Font = Enum.Font.GothamBold, TextSize = 13,
+}, header)
+corner(minimizeBtn)
+
+makeDraggable(header, main, syncPanels, function() saveSettings() end)
+local openWasDragged = makeDraggable(openButton, openButton)
+
+--------------------------------------------------------------------
+-- Ô NHẬP TÊN + DROPDOWN
+--------------------------------------------------------------------
+local targetRow = makeRow(main, 1, 28)
+targetRow.ZIndex = 5
+
+local targetBox = create("TextBox", {
+	Size = UDim2.new(1, -38, 1, 0),
+	BackgroundColor3 = COLORS.field,
+	Text = "", PlaceholderText = "Gõ tên rồi Enter (người1,người2)...",
+	TextColor3 = COLORS.white, PlaceholderColor3 = COLORS.grey,
+	Font = Enum.Font.Gotham, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left,
+	ClearTextOnFocus = false,
+}, targetRow)
+corner(targetBox)
+create("UIPadding", { PaddingLeft = UDim.new(0, 6) }, targetBox)
+
+local dropdownBtn = create("TextButton", {
+	Size = UDim2.new(0, 34, 1, 0), Position = UDim2.new(1, -34, 0, 0),
+	BackgroundColor3 = COLORS.field, Text = "▼", TextColor3 = COLORS.white,
+	Font = Enum.Font.GothamBold, TextSize = 13,
+}, targetRow)
+corner(dropdownBtn)
+
+local dropdown = create("ScrollingFrame", {
+	Size = UDim2.new(1, 0, 0, 140), Position = UDim2.new(0, 0, 1, 4),
+	BackgroundColor3 = Color3.fromRGB(35, 35, 35), BorderSizePixel = 0,
+	ScrollBarThickness = 4, CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	Visible = false, ZIndex = 10,
+}, targetRow)
+corner(dropdown)
+create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, dropdown)
+
+local function setDropdownOpen(open: boolean)
+	dropdown.Visible = open
+	dropdownBtn.Text = open and "▲" or "▼"
+end
+
+--------------------------------------------------------------------
+-- NÚT VỊ TRÍ
+--------------------------------------------------------------------
+local posButton = makeButton(main, "Vị trí: SAU LƯNG", COLORS.behind, 2, 26)
+
+--------------------------------------------------------------------
+-- THANH TRƯỢT
+--------------------------------------------------------------------
+type SliderConfig = {
+	min: number, max: number, step: number, default: number,
+	color: Color3, withBox: boolean?,
+	format: (number) -> (string, Color3?),
+	onChange: (number) -> (),
+}
+
+local function createSlider(parent: Instance, order: number, cfg: SliderConfig): (number) -> ()
+	local container = makeRow(parent, order, 38)
+	local label = makeLabel(container, "", 0, cfg.color)
+	label.Size = UDim2.new(1, cfg.withBox and -58 or 0, 0, 18)
+
+	local box: TextBox? = nil
+	if cfg.withBox then
+		box = create("TextBox", {
+			Size = UDim2.fromOffset(54, 22), Position = UDim2.new(1, -54, 0, 0),
+			BackgroundColor3 = COLORS.field, Text = "", TextColor3 = COLORS.white,
+			Font = Enum.Font.Gotham, TextSize = 12, ClearTextOnFocus = false,
+		}, container)
+		corner(box :: Instance, 5)
+	end
+
+	local track = create("Frame", {
+		Size = UDim2.new(1, 0, 0, 10), Position = UDim2.new(0, 0, 0, 24),
+		BackgroundColor3 = COLORS.track,
+	}, container)
+	corner(track, 5)
+	local fill = create("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = cfg.color }, track)
+	corner(fill, 5)
+	local knob = create("Frame", {
+		Size = UDim2.fromOffset(14, 18), AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.new(0, 0, 0.5, 0), BackgroundColor3 = cfg.color,
+	}, track)
+	corner(knob, 4)
+
+	local current = cfg.default
+	local function set(value: number, skipBox: boolean?)
+		value = math.clamp(value, cfg.min, cfg.max)
+		value = tonumber(string.format("%.3f", math.round(value / cfg.step) * cfg.step)) :: number
+		current = value
+		local alpha = (value - cfg.min) / (cfg.max - cfg.min)
+		fill.Size = UDim2.new(alpha, 0, 1, 0)
+		knob.Position = UDim2.new(alpha, 0, 0.5, 0)
+		local text, col = cfg.format(value)
+		label.Text, label.TextColor3 = text, col or cfg.color
+		if box and not skipBox then box.Text = tostring(value) end
+		cfg.onChange(value)
+	end
+
+	local dragging = false
+	local function fromInput(input: InputObject)
+		local alpha = math.clamp((input.Position.X - track.AbsolutePosition.X) / track.AbsoluteSize.X, 0, 1)
+		set(cfg.min + alpha * (cfg.max - cfg.min))
+	end
+
+	connect(track.InputBegan, function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			fromInput(input)
+		end
+	end)
+	connect(UserInputService.InputChanged, function(input: InputObject)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			fromInput(input)
+		end
+	end)
+	connect(UserInputService.InputEnded, function(input: InputObject)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = false
+		end
+	end)
+
+	if box then
+		connect(box.FocusLost, function()
+			local n = tonumber((box :: TextBox).Text)
+			if n then set(n) else (box :: TextBox).Text = tostring(current) end
+		end)
+	end
+
+	set(cfg.default)
+	return set
+end
+
+local setDelay = createSlider(main, 3, {
+	min = 0, max = MAX_DELAY, step = 0.001,
+	default = savedNumber(saved.delay, DEFAULT_DELAY, 0, MAX_DELAY),
+	color = COLORS.green,
+	format = function(v)
+		if v <= 0 then return "Độ trễ Loop: 0s (MAX)", COLORS.pink end
+		if v <= 0.1 then return string.format("Độ trễ Loop: %.3fs", v), COLORS.green end
+		return string.format("Độ trễ Loop: %.3fs", v), COLORS.yellow
+	end,
+	onChange = function(v) state.delay = v; saveSettings() end,
+})
+
+local setDistance = createSlider(main, 4, {
+	min = 0, max = MAX_DISTANCE, step = 0.1,
+	default = savedNumber(saved.distance, DEFAULT_DISTANCE, 0, MAX_DISTANCE),
+	color = COLORS.cyan, withBox = true,
+	format = function(v) return "Khoảng cách: " .. v .. "m" end,
+	onChange = function(v) state.distance = v; saveSettings() end,
+})
+
+--------------------------------------------------------------------
+-- NÚT TP / LOOP / TRẠNG THÁI / TÍNH NĂNG
+--------------------------------------------------------------------
+local tpRow = makeRow(main, 5, 28)
+create("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, tpRow)
+local normalTpBtn = makeButton(tpRow, "TP Thường", COLORS.blue, 1, 28)
+normalTpBtn.Size = UDim2.new(0.5, -3, 1, 0)
+local loopBtn = makeButton(tpRow, "Loop: TẮT", COLORS.off, 2, 28)
+loopBtn.Size = UDim2.new(0.5, -3, 1, 0)
+
+local statusLabel = makeLabel(main, "Đang nhắm: Chưa có", 6)
+statusLabel.Size = UDim2.new(1, 0, 0, 26)
+
+local multiBtn = makeButton(main, "TP Multiplayer: TẮT", COLORS.neutral, 7, 28)
+local keyBtn = makeButton(main, "Phím ghim: Chưa cài", COLORS.keyIdle, 8, 28)
+local stopKeyBtn = makeButton(main, "Phím Loop: Chưa cài", COLORS.keyIdle, 9, 28)
+local resetPosBtn = makeButton(main, "ĐẶT LẠI VỊ TRÍ MENU", COLORS.blue, 10, 26)
+local resetBtn = makeButton(main, "RESET CÀI ĐẶT", COLORS.reset, 11, 26)
+local clearBtn = makeButton(main, "XÓA MENU HOÀN TOÀN", COLORS.danger, 12, 26)
+
+-- Panel 3 chấm: tính năng phụ (các ô nhập ảnh/sound được tạo ở phần LOGIC bên dưới)
+makeLabel(sub, "TÍNH NĂNG PHỤ", 0)
+local ragdollBtn = makeButton(sub, "Ngã Sàn: TẮT", COLORS.off, 1, 28)
+local voidBtn = makeButton(sub, "Void Spam: TẮT", COLORS.off, 10, 28)
+local voidPanelBtn = makeButton(sub, "Bảng Void Spam", COLORS.blue, 11, 28)
+local spectateBtn = makeButton(sub, "Xem người bị chọn: TẮT", COLORS.off, 12, 28)
+local hitboxBtn = makeButton(sub, "Giảm Hitbox: TẮT", COLORS.off, 13, 28)
+local autoExecBtn = makeButton(sub, "Auto Execute: BẬT", COLORS.on, 15, 28)
+makeLabel(sub, "AIM", 20, COLORS.cyan)
+local aimBtn = makeButton(sub, "Aim: TẮT", COLORS.off, 21, 28)
+local aimModeBtn = makeButton(sub, "Kích hoạt: GIỮ CHUỘT PHẢI", COLORS.keyIdle, 22, 28)
+local aimTargetBtn = makeButton(sub, "Mục tiêu: GẦN TÂM NHẤT", COLORS.behind, 23, 28)
+local aimPartBtn = makeButton(sub, "Bộ phận: ĐẦU", COLORS.front, 24, 28)
+local aimWallBtn = makeButton(sub, "Check tường: TẮT", COLORS.off, 25, 26)
+local aimTeamBtn = makeButton(sub, "Bỏ đồng đội: TẮT", COLORS.off, 26, 26)
+local aimCircleBtn = makeButton(sub, "Vòng tầm nhắm: BẬT", COLORS.on, 27, 26)
+
+--------------------------------------------------------------------
+-- ẢNH TRÊN NÚT BẤM
+-- TextButton không có thuộc tính Image, nên mỗi nút được thêm 1 lớp ảnh
+-- và 1 nhãn chữ phản chiếu (chữ thật được ẩn) để chữ luôn nằm TRÊN ảnh.
+--------------------------------------------------------------------
+local buttonImages: { ImageLabel } = {}
+
+local function decorateButton(btn: TextButton)
+	local img = create("ImageLabel", {
+		Name = "BtnImage", BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		ImageTransparency = BTN_IMAGE_TRANSPARENCY,
+		ScaleType = Enum.ScaleType.Crop,
+		Visible = false, ZIndex = 1,
+	}, btn)
+	corner(img)
+	local txt = create("TextLabel", {
+		Name = "BtnText", BackgroundTransparency = 1,
+		Size = UDim2.fromScale(1, 1),
+		Text = btn.Text, TextColor3 = btn.TextColor3,
+		Font = Enum.Font.GothamBold, TextSize = btn.TextSize,
+		TextWrapped = true, ZIndex = 2,
+	}, btn)
+	btn.TextTransparency = 1
+	connect(btn:GetPropertyChangedSignal("Text"), function()
+		txt.Text = btn.Text
+	end)
+	table.insert(buttonImages, img)
+end
+
+for _, b in ipairs({
+	normalTpBtn, loopBtn, posButton, multiBtn, keyBtn, stopKeyBtn,
+	resetBtn, clearBtn, clearSelBtn, ragdollBtn, voidBtn, voidPanelBtn, spectateBtn, hitboxBtn, resetPosBtn, autoExecBtn,
+	aimBtn, aimModeBtn, aimTargetBtn, aimPartBtn, aimWallBtn, aimTeamBtn, aimCircleBtn,
+}) do
+	decorateButton(b)
+end
+
+--------------------------------------------------------------------
+-- LOGIC: DANH SÁCH MỤC TIÊU ĐÃ CHỌN
+--------------------------------------------------------------------
+local refreshDropdown: () -> () = function() end -- gán lại ở bên dưới
+
+local function updateStatus(msg: string?)
+	if msg then
+		statusLabel.Text = msg
+		return
+	end
+	local pin = state.pinTarget
+	if pin then
+		statusLabel.Text = "Đang nhắm: " .. pin.DisplayName .. " (GHIM NHANH)"
+	elseif #state.selected > 0 then
+		local names = {}
+		for _, p in ipairs(state.selected) do table.insert(names, p.DisplayName) end
+		statusLabel.Text = "Đang nhắm: " .. table.concat(names, ", ")
+	else
+		statusLabel.Text = "Đang nhắm: Chưa có"
+	end
+end
+
+local function indexOfSelected(p: Player): number?
+	for i, v in ipairs(state.selected) do
+		if v == p then return i end
+	end
+	return nil
+end
+
+local function refreshSelected()
+	for _, c in ipairs(selList:GetChildren()) do
+		if not c:IsA("UIListLayout") then c:Destroy() end
+	end
+	selTitle.Text = "ĐÃ CHỌN (" .. #state.selected .. ")"
+
+	if #state.selected == 0 then
+		local empty = makeLabel(selList, "Chưa chọn ai", 1, COLORS.grey)
+		empty.Font = Enum.Font.Gotham
+		empty.TextSize = 12
+	end
+
+	for i, p in ipairs(state.selected) do
+		local row = create("Frame", {
+			Size = UDim2.new(1, -6, 0, 26), BackgroundColor3 = COLORS.field, LayoutOrder = i,
+		}, selList)
+		corner(row, 5)
+		create("TextLabel", {
+			Size = UDim2.new(1, -32, 1, 0), Position = UDim2.fromOffset(6, 0),
+			BackgroundTransparency = 1, Text = p.DisplayName, TextColor3 = COLORS.white,
+			Font = Enum.Font.GothamBold, TextSize = 12,
+			TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+		}, row)
+		local x = create("TextButton", {
+			Size = UDim2.fromOffset(22, 22), Position = UDim2.new(1, -24, 0, 2),
+			BackgroundColor3 = COLORS.danger, Text = "X", TextColor3 = COLORS.white,
+			Font = Enum.Font.GothamBold, TextSize = 12,
+		}, row)
+		corner(x, 4)
+		x.MouseButton1Click:Connect(function()
+			local idx = indexOfSelected(p)
+			if idx then
+				table.remove(state.selected, idx)
+				refreshSelected()
+			end
+		end)
+	end
+
+	updateStatus()
+	if dropdown.Visible then refreshDropdown() end
+end
+
+local function toggleSelected(p: Player)
+	local idx = indexOfSelected(p)
+	if idx then
+		table.remove(state.selected, idx)
+	else
+		table.insert(state.selected, p)
+	end
+	refreshSelected()
+end
+
+local function findPlayer(query: string): Player?
+	local q = query:lower()
+	local prefixMatch: Player? = nil
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= player then
+			local name, display = p.Name:lower(), p.DisplayName:lower()
+			if name == q or display == q then return p end
+			if not prefixMatch and (name:sub(1, #q) == q or display:sub(1, #q) == q) then
+				prefixMatch = p
+			end
+		end
+	end
+	return prefixMatch
+end
+
+-- Đưa tên trong ô nhập vào danh sách đã chọn, rồi xóa ô nhập.
+local function commitText()
+	local text = targetBox.Text
+	if text:match("^%s*$") then return end
+
+	local found: { Player } = {}
+	local seen: { [Player]: boolean } = {}
+	for _, raw in ipairs(string.split(text, ",")) do
+		local q = raw:match("^%s*(.-)%s*$") :: string
+		if q ~= "" then
+			local p = findPlayer(q)
+			if p and not seen[p] then
+				seen[p] = true
+				table.insert(found, p)
+			end
+		end
+	end
+
+	if #found == 0 then
+		updateStatus("Không tìm thấy: " .. text) -- giữ nguyên chữ để sửa lại
+		return
+	end
+
+	if state.multi then
+		for _, p in ipairs(found) do
+			if not indexOfSelected(p) then table.insert(state.selected, p) end
+		end
+	else
+		state.selected = found
+	end
+	targetBox.Text = ""
+	refreshSelected()
+end
+
+connect(targetBox.FocusLost, commitText)
+
+connect(clearSelBtn.MouseButton1Click, function()
+	table.clear(state.selected)
+	refreshSelected()
+end)
+
+-- Bật/tắt ô "Đã chọn"
+local function setSelVisible(on: boolean)
+	state.selVisible = on
+	selPanel.Visible = on and main.Visible
+	selBtn.BackgroundColor3 = on and COLORS.multiOn or COLORS.track
+	saveSettings()
+end
+connect(selBtn.MouseButton1Click, function() setSelVisible(not state.selVisible) end)
+
+--------------------------------------------------------------------
+-- DROPDOWN
+--------------------------------------------------------------------
+refreshDropdown = function()
+	for _, c in ipairs(dropdown:GetChildren()) do
+		if c:IsA("TextButton") then c:Destroy() end
+	end
+	local order = 0
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p ~= player then
+			order += 1
+			local item = create("TextButton", {
+				Size = UDim2.new(1, 0, 0, 35),
+				BackgroundColor3 = indexOfSelected(p) and COLORS.multiOn or COLORS.field,
+				BorderSizePixel = 0, Text = "", AutoButtonColor = true,
+				LayoutOrder = order, ZIndex = 10,
+			}, dropdown)
+			local img = create("ImageLabel", {
+				Size = UDim2.fromOffset(27, 27), Position = UDim2.fromOffset(5, 4),
+				BackgroundColor3 = COLORS.panel, ZIndex = 11,
+			}, item)
+			corner(img, 4)
+			create("TextLabel", {
+				Size = UDim2.new(1, -40, 1, 0), Position = UDim2.fromOffset(37, 0),
+				BackgroundTransparency = 1, Text = p.DisplayName .. " (@" .. p.Name .. ")",
+				TextColor3 = COLORS.white, Font = Enum.Font.GothamBold, TextSize = 12,
+				TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+				ZIndex = 11,
+			}, item)
+
+			task.spawn(function()
+				local ok, content = pcall(Players.GetUserThumbnailAsync, Players, p.UserId,
+					Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size48x48)
+				if ok and img.Parent then img.Image = content end
+			end)
+
+			item.MouseButton1Click:Connect(function()
+				if state.multi then
+					toggleSelected(p) -- bấm lần nữa để bỏ chọn
+				else
+					state.selected = { p }
+					refreshSelected()
+					setDropdownOpen(false)
+				end
+			end)
+		end
+	end
+end
+
+connect(dropdownBtn.MouseButton1Click, function()
+	if dropdown.Visible then
+		setDropdownOpen(false)
+	else
+		refreshDropdown()
+		setDropdownOpen(true)
+	end
+end)
+connect(Players.PlayerAdded, function() if dropdown.Visible then refreshDropdown() end end)
+connect(Players.PlayerRemoving, function(leaving: Player)
+	local idx = indexOfSelected(leaving)
+	if idx then
+		table.remove(state.selected, idx)
+		refreshSelected()
+	end
+	if state.pinTarget == leaving then state.pinTarget = nil end
+	task.defer(function() if dropdown.Visible then refreshDropdown() end end)
+end)
+
+--------------------------------------------------------------------
+-- LOGIC: DỊCH CHUYỂN
+--------------------------------------------------------------------
+local function getRoot(char: Model?): BasePart?
+	if not char then return nil end
+	local root = char:FindFirstChild("HumanoidRootPart")
+	return if root and root:IsA("BasePart") then root else nil
+end
+
+local function teleportTo(target: Player)
+	local myRoot, targetRoot = getRoot(player.Character), getRoot(target.Character)
+	if not (myRoot and targetRoot) then return end
+	myRoot.AssemblyLinearVelocity = Vector3.zero
+	myRoot.AssemblyAngularVelocity = Vector3.zero
+	local offset
+	if state.position == "Behind" then
+		offset = CFrame.new(0, 0, state.distance)
+	else
+		offset = CFrame.new(0, 0, -state.distance) * CFrame.Angles(0, math.pi, 0)
+	end
+	local cf = targetRoot.CFrame * offset
+	state.voidBase = cf -- Void Spam Bait dùng làm vị trí thật
+	state.lastTarget = target
+	myRoot.CFrame = cf
+end
+
+local function setLooping(on: boolean)
+	state.looping = on
+	loopBtn.Text = on and "Loop: BẬT" or "Loop: TẮT"
+	loopBtn.BackgroundColor3 = on and COLORS.on or COLORS.off
+	if not on then
+		state.pinTarget = nil
+		updateStatus()
+	end
+end
+
+-- Mỗi nhịp chỉ TP tới 1 mục tiêu rồi xoay vòng
+local accumulator, index = 0, 0
+local voidStep: () -> () = function() end -- gán lại ở phần VOID SPAM v2 bên dưới
+local function loopStep(dt: number)
+	if not state.looping then return end
+	accumulator += dt
+	if accumulator < state.delay then return end
+	accumulator = 0
+
+	local pin = state.pinTarget
+	if pin then
+		if not pin.Parent then
+			setLooping(false)
+			updateStatus("Mục tiêu ghim đã rời game")
+			return
+		end
+		teleportTo(pin)
+		return
+	end
+
+	for i = #state.selected, 1, -1 do
+		if not state.selected[i].Parent then table.remove(state.selected, i) end
+	end
+	if #state.selected == 0 then
+		setLooping(false)
+		refreshSelected()
+		updateStatus("Mục tiêu đã rời game")
+		return
+	end
+	index = index % #state.selected + 1
+	teleportTo(state.selected[index])
+end
+connect(RunService.Heartbeat, function(dt: number)
+	loopStep(dt)
+	voidStep() -- luôn chạy SAU loop để dùng đúng vị trí thật
+end)
+
+--------------------------------------------------------------------
+-- LOGIC: VOID SPAM v2
+-- Cách hoạt động (khác hẳn bản cũ):
+--   * Heartbeat (SAU physics, đúng lúc vị trí được gửi lên server):
+--       đưa nhân vật tới điểm void theo kiểu + nhịp đã chọn.
+--   * RenderStepped (ưu tiên First) và Stepped (TRƯỚC physics):
+--       trả nhân vật về vị trí thật.
+-- Nhờ vậy màn hình và vật lý của BẠN luôn ở vị trí thật (không giật, không khựng
+-- khi di chuyển), còn vị trí gửi lên server thì nằm ở điểm void.
+-- Mọi thông số chỉnh trong bảng riêng (nút "Bảng Void Spam" ở panel 3 chấm).
+--------------------------------------------------------------------
+local TAU = math.pi * 2
+local VOID_DIST_MIN_LIMIT = 100
+local VOID_DIST_MAX_LIMIT = 159000000
+local VOID_BIND_NAME = "OmniVoidRestore"
+local VOID_PANEL_WIDTH = 240
+
+local VOID_MODES: { string } = {
+	"Random", "Circle", "Spiral", "Sphere", "Vertical", "Far", "Grid", "Zigzag", "Wave", "Burst", "Frenzy",
+}
+
+local VOID_MODE_LABELS: { [string]: string } = {
+	Random = "NGẪU NHIÊN", Circle = "VÒNG TRÒN", Spiral = "XOẮN ỐC", Sphere = "MẶT CẦU",
+	Vertical = "LÊN XUỐNG", Far = "XA TỐI ĐA", Grid = "LƯỚI", Zigzag = "ZÍCH ZẮC",
+	Wave = "SÓNG", Burst = "NHỬ GẦN-XA", Frenzy = "CUỒNG ĐỘNG",
+}
+
+local VOID_MODE_INFO: { [string]: string } = {
+	Random = "Nháy tới điểm ngẫu nhiên, khoảng cách từ Min tới Max (thang log).",
+	Circle = "Nháy lần lượt quanh một vòng tròn (Bán kính, Độ cao, Tốc độ).",
+	Spiral = "Vòng tròn có bán kính phình to / thu nhỏ giữa Min và Bán kính.",
+	Sphere = "Rải điểm đều trên mặt cầu bán kính đã chọn (góc vàng).",
+	Vertical = "Nháy thẳng lên trời, độ cao dao động giữa Min và Max.",
+	Far = "Luôn nháy tới Max, hướng xoay dần theo Tốc độ.",
+	Grid = "Nháy qua lưới 5x5 điểm, mỗi ô cách nhau một Bán kính.",
+	Zigzag = "Nháy trái-phải xen kẽ, khoảng cách lúc tăng lúc giảm.",
+	Wave = "Điểm nháy chạy theo đường sóng sin 3D.",
+	Burst = "Xen kẽ điểm gần (vài chục stud) và điểm xa để đánh lạc hướng.",
+	Frenzy = "Kết hợp xoay liên tục theo tốc độ và chọn hướng ngẫu nhiên mỗi nhịp.",
+}
+
+local VOID_DEFAULTS = {
+	mode = "Random",
+	minDist = 1000,
+	maxDist = 159000000,
+	radius = 10000,
+	height = 5000,
+	speed = 0.6,
+	voidFrames = 2, -- số nhịp Heartbeat ở điểm void
+	realFrames = 1, -- số nhịp Heartbeat gửi vị trí thật (0 = luôn void)
+	safe = true, -- true = không bao giờ nháy xuống dưới map
+}
+
+-- Đọc thông số đã lưu
+local savedVoid: any = saved.voidCfg
+local function voidSavedNumber(key: string, min: number, max: number): number
+	local default: number = (VOID_DEFAULTS :: any)[key]
+	if type(savedVoid) == "table" then return savedNumber(savedVoid[key], default, min, max) end
+	return default
+end
+
+local voidCfg: any = {
+	mode = VOID_DEFAULTS.mode,
+	minDist = voidSavedNumber("minDist", VOID_DIST_MIN_LIMIT, VOID_DIST_MAX_LIMIT),
+	maxDist = voidSavedNumber("maxDist", VOID_DIST_MIN_LIMIT, VOID_DIST_MAX_LIMIT),
+	radius = voidSavedNumber("radius", VOID_DIST_MIN_LIMIT, VOID_DIST_MAX_LIMIT),
+	height = voidSavedNumber("height", 0, 792000000),
+	speed = voidSavedNumber("speed", 0.05, 731000),
+	voidFrames = math.floor(voidSavedNumber("voidFrames", 1, 8)),
+	realFrames = math.floor(voidSavedNumber("realFrames", 0, 8)),
+	safe = not (type(savedVoid) == "table" and savedVoid.safe == false),
+}
+-- Luôn khởi động ở chế độ Random theo yêu cầu; có thể đổi mode bằng nút trên UI.
+
+local voidSession = {
+	frame = 0, -- vị trí trong chu kỳ nhịp
+	applied = false, -- true = nhân vật đang ở điểm void (chưa trả về)
+	angle = 0,
+	phase = 0,
+	index = 0,
+}
+local voidBound = false
+local voidPlaced = false
+
+--------------------------------------------------------------------
+-- VOID SPAM v2: TÍNH ĐIỂM NHÁY (offset so với vị trí thật)
+--------------------------------------------------------------------
+local function formatStuds(n: number): string
+	if n >= 1e6 then return string.format("%.2fM", n / 1e6) end
+	if n >= 1e3 then return string.format("%.1fK", n / 1e3) end
+	return string.format("%.0f", n)
+end
+
+-- Khoảng cách ngẫu nhiên phân bố theo log giữa Min và Max
+local function pickDistance(cfg: any): number
+	local lo, hi = math.min(cfg.minDist, cfg.maxDist), math.max(cfg.minDist, cfg.maxDist)
+	local a, b = math.log(lo), math.log(hi)
+	return math.exp(a + math.random() * (b - a))
+end
+
+-- Nội suy theo log giữa hai giá trị (s từ 0 đến 1)
+local function logLerp(lo: number, hi: number, s: number): number
+	local a, b = math.log(math.max(1, math.min(lo, hi))), math.log(math.max(1, math.max(lo, hi)))
+	return math.exp(a + s * (b - a))
+end
+
+-- Hướng ngẫu nhiên trên mặt cầu (chỉ nửa trên nếu chế độ an toàn)
+local function randomDirection(safe: boolean): Vector3
+	local theta = math.random() * TAU
+	local y = math.random() * 2 - 1
+	if safe then y = math.abs(y) end
+	local r = math.sqrt(math.max(0, 1 - y * y))
+	return Vector3.new(r * math.cos(theta), y, r * math.sin(theta))
+end
+
+local VOID_MODE_FUNCS: { [string]: (any) -> Vector3 } = {}
+
+VOID_MODE_FUNCS.Random = function(cfg: any): Vector3
+	return randomDirection(cfg.safe) * pickDistance(cfg)
+end
+
+VOID_MODE_FUNCS.Circle = function(cfg: any): Vector3
+	voidSession.angle = (voidSession.angle + cfg.speed) % TAU
+	local a = voidSession.angle
+	return Vector3.new(math.cos(a) * cfg.radius, cfg.height, math.sin(a) * cfg.radius)
+end
+
+VOID_MODE_FUNCS.Spiral = function(cfg: any): Vector3
+	voidSession.angle = (voidSession.angle + cfg.speed) % TAU
+	voidSession.phase += cfg.speed * 0.25
+	local s = (math.sin(voidSession.phase) + 1) / 2
+	local r = logLerp(cfg.minDist, cfg.radius, s)
+	local a = voidSession.angle
+	return Vector3.new(math.cos(a) * r, cfg.height, math.sin(a) * r)
+end
+
+VOID_MODE_FUNCS.Sphere = function(cfg: any): Vector3
+	voidSession.index += 1
+	local i = voidSession.index
+	local y = 1 - 2 * ((i * 0.61803398875) % 1)
+	if cfg.safe then y = math.abs(y) end
+	local r = math.sqrt(math.max(0, 1 - y * y))
+	local theta = i * 2.39996323
+	return Vector3.new(math.cos(theta) * r, y, math.sin(theta) * r) * cfg.radius
+end
+
+VOID_MODE_FUNCS.Vertical = function(cfg: any): Vector3
+	voidSession.phase += cfg.speed
+	local s = (math.sin(voidSession.phase) + 1) / 2
+	local d = logLerp(cfg.minDist, cfg.maxDist, s)
+	local sign = 1
+	if not cfg.safe and math.sin(voidSession.phase * 0.5) < 0 then sign = -1 end
+	return Vector3.new(0, d * sign, 0)
+end
+
+VOID_MODE_FUNCS.Far = function(cfg: any): Vector3
+	voidSession.angle = (voidSession.angle + cfg.speed) % TAU
+	local a = voidSession.angle
+	local dir = Vector3.new(math.cos(a) * 0.5, 1, math.sin(a) * 0.5)
+	return dir.Unit * math.max(cfg.minDist, cfg.maxDist)
+end
+
+VOID_MODE_FUNCS.Grid = function(cfg: any): Vector3
+	voidSession.index += 1
+	local n = 5
+	local i = voidSession.index % (n * n)
+	local gx, gz = i % n - 2, math.floor(i / n) - 2
+	return Vector3.new(gx * cfg.radius, cfg.height, gz * cfg.radius)
+end
+
+VOID_MODE_FUNCS.Zigzag = function(cfg: any): Vector3
+	voidSession.index += 1
+	local i = voidSession.index
+	local sign = if i % 2 == 0 then 1 else -1
+	local grow = 0.25 + 0.75 * math.abs(math.sin(i * 0.1))
+	return Vector3.new(sign * cfg.radius * grow, cfg.height, math.cos(i * 0.37) * cfg.radius * 0.2)
+end
+
+VOID_MODE_FUNCS.Wave = function(cfg: any): Vector3
+	voidSession.phase += cfg.speed * 0.3
+	local p = voidSession.phase
+	return Vector3.new(
+		math.sin(p) * cfg.radius,
+		cfg.height + math.abs(math.cos(p * 1.7)) * cfg.radius * 0.5,
+		math.cos(p * 0.8) * cfg.radius
+	)
+end
+
+VOID_MODE_FUNCS.Burst = function(cfg: any): Vector3
+	if math.random() < 0.5 then
+		-- điểm gần: vài chục stud quanh vị trí thật, làm đối thủ đoán sai
+		local a = math.random() * TAU
+		local d = 20 + math.random() * 180
+		return Vector3.new(math.cos(a) * d, 8 + math.random() * 20, math.sin(a) * d)
+	end
+	return randomDirection(cfg.safe) * pickDistance(cfg)
+end
+
+-- Cuồng Động: xoay hướng liên tục, đồng thời đổi vector ngẫu nhiên mỗi nhịp.
+VOID_MODE_FUNCS.Frenzy = function(cfg: any): Vector3
+	voidSession.angle = (voidSession.angle + (cfg.speed % TAU)) % TAU
+	local dir = randomDirection(cfg.safe) * pickDistance(cfg)
+	local c, sn = math.cos(voidSession.angle), math.sin(voidSession.angle)
+	return Vector3.new(dir.X * c - dir.Z * sn, dir.Y, dir.X * sn + dir.Z * c)
+end
+
+--------------------------------------------------------------------
+-- VOID SPAM v2: ĐỘNG CƠ
+--------------------------------------------------------------------
+-- Trả nhân vật về vị trí thật (gọi ở RenderStepped + Stepped)
+local function voidRestore()
+	if not voidSession.applied then return end
+	voidSession.applied = false
+	local root = getRoot(player.Character)
+	local base = state.voidBase
+	if root and base then root.CFrame = base end
+end
+
+-- Chạy mỗi Heartbeat, SAU loop (được gọi từ Heartbeat chung ở phần loop)
+voidStep = function()
+	if not state.voidBait then return end
+	local char = player.Character
+	local root = getRoot(char)
+	if not root then return end
+	local humanoid = if char then char:FindFirstChildOfClass("Humanoid") else nil
+	if humanoid and humanoid.Health <= 0 then return end
+
+	if voidSession.applied then voidRestore() end -- phòng khi RenderStepped bị bỏ lỡ
+
+	-- Vị trí thật: khi Loop đang chạy thì lấy điểm loop vừa TP tới, ngược lại lấy vị trí hiện tại
+	local base: CFrame
+	local stored = state.voidBase
+	if state.looping and stored then
+		base = stored
+	else
+		base = root.CFrame
+		state.voidBase = base
+	end
+
+	local cfg = voidCfg
+	local cycle = math.max(1, cfg.realFrames + cfg.voidFrames)
+	voidSession.frame = voidSession.frame % cycle + 1
+	if voidSession.frame <= cfg.realFrames then return end -- nhịp "thật": server nhận vị trí thật
+
+	local pick = VOID_MODE_FUNCS[cfg.mode] or VOID_MODE_FUNCS.Random
+	local offset = pick(cfg)
+	local mag = offset.Magnitude
+	if mag ~= mag or mag == math.huge then return end -- NaN / vô cực
+
+	local target = base.Position + offset
+	if cfg.safe then
+		local floorY = workspace.FallenPartsDestroyHeight + 50
+		if target.Y < floorY then target = Vector3.new(target.X, floorY, target.Z) end
+	end
+	root.CFrame = CFrame.new(target) * base.Rotation
+	voidSession.applied = true
+end
+
+connect(RunService.Stepped, function() voidRestore() end)
+
+--------------------------------------------------------------------
+-- VOID SPAM v2: BẢNG ĐIỀU KHIỂN
+--------------------------------------------------------------------
+local voidPanel = create("ScrollingFrame", {
+	Size = UDim2.new(0, if IS_TOUCH_LAYOUT then MAIN_WIDTH else VOID_PANEL_WIDTH, 0, PANEL_HEIGHT),
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollingDirection = Enum.ScrollingDirection.Y,
+	ScrollBarThickness = if IS_TOUCH_LAYOUT then 5 else 4,
+	ScrollBarImageColor3 = COLORS.cyan,
+	Position = UDim2.new(0, 700, 0.2, 0),
+	Visible = false,
+	Active = true,
+	BorderSizePixel = 0,
+}, gui)
+styleBox(voidPanel, COLORS.panel)
+
+local voidHeader = makeRow(voidPanel, 0, 26)
+local voidTitle = makeLabel(voidHeader, "VOID SPAM v2", 0, COLORS.cyan)
+voidTitle.Size = UDim2.new(1, -30, 1, 0)
+local voidClose = create("TextButton", {
+	Size = UDim2.fromOffset(24, 24), Position = UDim2.new(1, -24, 0, 1),
+	BackgroundColor3 = COLORS.danger, Text = "X", TextColor3 = COLORS.white,
+	Font = Enum.Font.GothamBold, TextSize = 13,
+}, voidHeader)
+corner(voidClose)
+connect(voidClose.MouseButton1Click, function() voidPanel.Visible = false end)
+makeDraggable(voidHeader, voidPanel, nil, function() saveSettings() end)
+
+local voidToggleBtn = makeButton(voidPanel, "Void Spam: TẮT", COLORS.off, 1, 34)
+local voidModeBtn = makeButton(voidPanel, "", COLORS.blue, 2, 34)
+local voidInfo = makeLabel(voidPanel, "", 3, COLORS.grey)
+voidInfo.Font = Enum.Font.Gotham
+voidInfo.TextSize = 11
+voidInfo.Size = UDim2.new(1, 0, 0, 46)
+voidInfo.TextYAlignment = Enum.TextYAlignment.Top
+
+local voidSecDist = makeLabel(voidPanel, "KHOẢNG CÁCH (thang log, stud)", 4, COLORS.cyan)
+voidSecDist.TextSize = 11
+
+local voidSetters: { [string]: (number) -> () } = {}
+
+-- Thanh trượt theo thang log: giá trị thật = 10 ^ vị trí thanh
+local function addLogSlider(order: number, label: string, key: string, color: Color3)
+	voidSetters[key] = createSlider(voidPanel, order, {
+		min = math.log10(VOID_DIST_MIN_LIMIT), max = math.log10(VOID_DIST_MAX_LIMIT), step = 0.01,
+		default = math.log10(math.clamp(voidCfg[key], VOID_DIST_MIN_LIMIT, VOID_DIST_MAX_LIMIT)),
+		color = color,
+		format = function(v) return label .. ": " .. formatStuds(10 ^ v) end,
+		onChange = function(v)
+			voidCfg[key] = math.clamp(math.floor(10 ^ v + 0.5), VOID_DIST_MIN_LIMIT, VOID_DIST_MAX_LIMIT)
+			saveSettings()
+		end,
+	})
+end
+addLogSlider(5, "Tối thiểu", "minDist", COLORS.green)
+addLogSlider(6, "Tối đa", "maxDist", COLORS.pink)
+addLogSlider(7, "Bán kính", "radius", COLORS.cyan)
+
+voidSetters.height = createSlider(voidPanel, 8, {
+	min = 0, max = 792000000, step = 50, default = voidCfg.height, color = COLORS.yellow,
+	format = function(v) return "Độ cao: " .. formatStuds(v) end,
+	onChange = function(v) voidCfg.height = v; saveSettings() end,
+})
+
+voidSetters.speed = createSlider(voidPanel, 9, {
+	min = 0.05, max = 731000, step = 1000, default = voidCfg.speed, color = COLORS.green,
+	format = function(v) return string.format("Tốc độ xoay: %.2f rad/nhịp", v) end,
+	onChange = function(v) voidCfg.speed = v; saveSettings() end,
+})
+
+local voidSecBeat = makeLabel(voidPanel, "NHỊP (1 nhịp = 1 Heartbeat)", 10, COLORS.cyan)
+voidSecBeat.TextSize = 11
+
+voidSetters.voidFrames = createSlider(voidPanel, 11, {
+	min = 1, max = 8, step = 1, default = voidCfg.voidFrames, color = COLORS.pink,
+	format = function(v) return "Nhịp ở void: " .. v end,
+	onChange = function(v) voidCfg.voidFrames = math.floor(v); saveSettings() end,
+})
+
+voidSetters.realFrames = createSlider(voidPanel, 12, {
+	min = 0, max = 8, step = 1, default = voidCfg.realFrames, color = COLORS.green,
+	format = function(v)
+		if v <= 0 then return "Nhịp ở vị trí thật: 0 (luôn void)", COLORS.pink end
+		return "Nhịp ở vị trí thật: " .. v
+	end,
+	onChange = function(v) voidCfg.realFrames = math.floor(v); saveSettings() end,
+})
+
+local voidSafeBtn = makeButton(voidPanel, "", COLORS.on, 13, 34)
+local voidKeyBtn = makeButton(voidPanel, "Phím Void: Chưa cài", COLORS.keyIdle, 14, 34)
+local voidResetBtn = makeButton(voidPanel, "ĐẶT LẠI THÔNG SỐ VOID", COLORS.reset, 15, 30)
+
+--------------------------------------------------------------------
+-- GOD PRESETS: GIAO DIỆN / BỘ ĐẾM CỤC BỘ (KHÔNG CAN THIỆP VOID ENGINE)
+--------------------------------------------------------------------
+local GOD_PRESETS = {
+    Normal = { height = 1e9, distance = 1e9, radius = 1e9, rotation = 1e9 },
+    God = { height = 10e9, distance = 8e9, radius = 5e9, rotation = 500e6 },
+    Frenzy = { height = 22e9, distance = 10e9, radius = 1e9, rotation = 1e9 },
+}
+local godPreset = "Normal"
+local godUiActive = false
+local godTimerToken = 0
+local godDuration = 30
+
+local godSection = makeLabel(voidPanel, "GOD MODE PRESETS (HIỂN THỊ CỤC BỘ)", 16, COLORS.cyan)
+godSection.TextSize = 11
+local godInfo = makeLabel(voidPanel, "", 17, COLORS.grey)
+godInfo.Size = UDim2.new(1, 0, 0, 58)
+godInfo.TextSize = 11
+godInfo.TextYAlignment = Enum.TextYAlignment.Top
+local godStatus = makeLabel(voidPanel, "God UI: TẮT", 18, COLORS.yellow)
+godStatus.TextSize = 11
+
+local function refreshGodPreset()
+    local p = GOD_PRESETS[godPreset]
+    godInfo.Text = string.format(
+        "%s\nCao: %s | Xa: %s\nBán kính: %s | Xoay: %s\nChỉ là preset giao diện; không thay đổi cơ chế Void hoặc server.",
+        godPreset, formatStuds(p.height), formatStuds(p.distance), formatStuds(p.radius), formatStuds(p.rotation)
+    )
+end
+
+local godNormalBtn = makeButton(voidPanel, "Preset: NORMAL (1B)", COLORS.blue, 19, 30)
+local godModeBtn = makeButton(voidPanel, "Preset: GOD MODE", COLORS.blue, 20, 30)
+local godFrenzyBtn = makeButton(voidPanel, "Preset: GOD CUỒNG NỘ", COLORS.blue, 21, 30)
+local godTimerBtn = makeButton(voidPanel, "BẬT BỘ ĐẾM GOD UI (30 GIÂY)", COLORS.on, 22, 30)
+local godOffBtn = makeButton(voidPanel, "TẮT GOD UI", COLORS.off, 23, 30)
+
+local function setGodPreset(name: string)
+    if GOD_PRESETS[name] == nil then return end
+    godPreset = name
+    refreshGodPreset()
+    saveSettings()
+end
+
+connect(godNormalBtn.MouseButton1Click, function() setGodPreset("Normal") end)
+connect(godModeBtn.MouseButton1Click, function() setGodPreset("God") end)
+connect(godFrenzyBtn.MouseButton1Click, function() setGodPreset("Frenzy") end)
+connect(godTimerBtn.MouseButton1Click, function()
+    godTimerToken += 1
+    local token = godTimerToken
+    godUiActive = true
+    local expires = os.clock() + godDuration
+    task.spawn(function()
+        while token == godTimerToken and os.clock() < expires and gui.Parent do
+            local left = math.max(0, math.ceil(expires - os.clock()))
+            godStatus.Text = "God UI: BẬT • " .. left .. " giây (không phải bất tử)"
+            task.wait(0.25)
+        end
+        if token == godTimerToken then
+            godUiActive = false
+            godStatus.Text = "God UI: HẾT GIỜ • Không có bảo vệ server"
+        end
+    end)
+end)
+connect(godOffBtn.MouseButton1Click, function()
+    godTimerToken += 1
+    godUiActive = false
+    godStatus.Text = "God UI: TẮT"
+end)
+refreshGodPreset()
+
+for _, b in ipairs({ voidToggleBtn, voidModeBtn, voidSafeBtn, voidKeyBtn, voidResetBtn }) do
+	decorateButton(b)
+end
+
+--------------------------------------------------------------------
+-- VOID SPAM v2: HÀM ĐIỀU KHIỂN
+--------------------------------------------------------------------
+local function setVoidMode(mode: string)
+	if not table.find(VOID_MODES, mode) then mode = "Random" end
+	voidCfg.mode = mode
+	voidModeBtn.Text = "Kiểu: " .. (VOID_MODE_LABELS[mode] or mode)
+	voidInfo.Text = VOID_MODE_INFO[mode] or ""
+	saveSettings()
+end
+
+local function setVoidSafe(on: boolean)
+	voidCfg.safe = on
+	voidSafeBtn.Text = on and "Chống rơi map: BẬT" or "Chống rơi map: TẮT (dễ chết!)"
+	voidSafeBtn.BackgroundColor3 = on and COLORS.on or COLORS.off
+	saveSettings()
+end
+
+local function setVoidSpam(on: boolean)
+	state.voidBait = on
+	local text = on and "Void Spam: BẬT" or "Void Spam: TẮT"
+	local color = on and COLORS.on or COLORS.off
+	voidBtn.Text, voidBtn.BackgroundColor3 = text, color
+	voidToggleBtn.Text, voidToggleBtn.BackgroundColor3 = text, color
+	if on then
+		voidSession.frame = 0
+		if not voidBound then
+			voidBound = true
+			-- First: chạy trước camera và các script điều khiển, nên mọi thứ BẠN thấy là vị trí thật
+			RunService:BindToRenderStep(VOID_BIND_NAME, Enum.RenderPriority.First.Value, voidRestore)
+		end
+	else
+		if voidBound then
+			voidBound = false
+			RunService:UnbindFromRenderStep(VOID_BIND_NAME)
+		end
+		voidRestore() -- đang ở điểm void thì đưa về vị trí thật
+		if not state.looping then state.voidBase = nil end
+	end
+end
+
+local function resetVoidConfig()
+	local d = VOID_DEFAULTS
+	setVoidMode(d.mode)
+	voidSetters.minDist(math.log10(d.minDist))
+	voidSetters.maxDist(math.log10(d.maxDist))
+	voidSetters.radius(math.log10(d.radius))
+	voidSetters.height(d.height)
+	voidSetters.speed(d.speed)
+	voidSetters.voidFrames(d.voidFrames)
+	voidSetters.realFrames(d.realFrames)
+	setVoidSafe(d.safe)
+end
+
+local function openVoidPanel()
+	if not voidPlaced then
+		local p = main.Position
+		if IS_TOUCH_LAYOUT then
+			voidPanel.Position = p
+		else
+			voidPanel.Position = UDim2.new(p.X.Scale, p.X.Offset + MAIN_WIDTH + SUB_WIDTH + 20, p.Y.Scale, p.Y.Offset)
+		end
+		voidPlaced = true
+	end
+	voidPanel.Visible = true
+end
+
+connect(voidBtn.MouseButton1Click, function() setVoidSpam(not state.voidBait) end)
+connect(voidToggleBtn.MouseButton1Click, function() setVoidSpam(not state.voidBait) end)
+connect(voidModeBtn.MouseButton1Click, function()
+	local idx = table.find(VOID_MODES, voidCfg.mode) or 1
+	setVoidMode(VOID_MODES[idx % #VOID_MODES + 1])
+end)
+connect(voidSafeBtn.MouseButton1Click, function() setVoidSafe(not voidCfg.safe) end)
+connect(voidResetBtn.MouseButton1Click, resetVoidConfig)
+connect(voidPanelBtn.MouseButton1Click, function()
+	if voidPanel.Visible then voidPanel.Visible = false else openVoidPanel() end
+end)
+
+setVoidMode(voidCfg.mode)
+setVoidSafe(voidCfg.safe)
+setVoidSpam(false)
+
+--------------------------------------------------------------------
+-- LOGIC: XEM NGƯỜI CHƠI BỊ CHỌN (camera bám theo mục tiêu)
+-- Ưu tiên: người đang ghim > người vừa TP tới > người đầu tiên trong danh sách.
+--------------------------------------------------------------------
+local function restoreCamera()
+	local cam = workspace.CurrentCamera
+	local char = player.Character
+	local hum = if char then char:FindFirstChildOfClass("Humanoid") else nil
+	if cam and hum then
+		cam.CameraType = Enum.CameraType.Custom
+		cam.CameraSubject = hum
+	end
+end
+
+-- Spectate: coroutine riêng chạy mỗi RenderStepped, dùng pcall để chống crash
+-- Cách này hoạt động trên mọi executor kể cả khi BindToRenderStep bị giới hạn.
+local specThread: thread? = nil
+
+local function getSpectateTarget(): Player?
+	local t: Player? = state.pinTarget or state.lastTarget or state.selected[1]
+	if t and not t.Parent then
+		if t == state.pinTarget then state.pinTarget = nil end
+		if t == state.lastTarget then state.lastTarget = nil end
+		t = nil
+		for _, p in ipairs(state.selected) do
+			if p.Parent then t = p; break end
+		end
+	end
+	return t
+end
+
+local function setSpectate(on: boolean)
+	state.spectate = on
+	spectateBtn.Text = on and "Xem người bị chọn: BẬT" or "Xem người bị chọn: TẮT"
+	spectateBtn.BackgroundColor3 = on and COLORS.on or COLORS.off
+
+	if specThread then
+		task.cancel(specThread)
+		specThread = nil
+	end
+
+	if on then
+		specThread = task.spawn(function()
+			while state.spectate do
+				RunService.RenderStepped:Wait()
+				if not state.spectate then break end
+				local ok, err = pcall(function()
+					local cam = workspace.CurrentCamera
+					if not cam then return end
+					local t = getSpectateTarget()
+					if not t then
+						cam.CameraType = Enum.CameraType.Custom
+						local myChar = player.Character
+						local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+						if myHum then cam.CameraSubject = myHum end
+						return
+					end
+					local char = t.Character
+					local hum = char and char:FindFirstChildOfClass("Humanoid")
+					if hum then
+						cam.CameraType = Enum.CameraType.Custom
+						cam.CameraSubject = hum
+					end
+				end)
+				if not ok then task.wait(0.1) end
+			end
+		end)
+	else
+		restoreCamera()
+	end
+end
+connect(spectateBtn.MouseButton1Click, function() setSpectate(not state.spectate) end)
+
+--------------------------------------------------------------------
+-- LOGIC: GIẢM HITBOX
+-- Thu nhỏ mọi bộ phận (Size) và kéo các khớp Motor6D (C0/C1) lại gần nhau,
+-- nên tay chân chui vào thân, cả nhân vật gộp thành một khối nhỏ.
+-- HumanoidRootPart (hitbox của Humanoid) cũng được thu nhỏ theo.
+--------------------------------------------------------------------
+local hitboxSaved: { [Instance]: any } = {}
+
+local function scaleCFrame(cf: CFrame, k: number): CFrame
+	return CFrame.new(cf.Position * k) * (cf - cf.Position)
+end
+
+local function restoreHitbox()
+	for inst, data in pairs(hitboxSaved) do
+		if inst.Parent then
+			if inst:IsA("BasePart") and data.size then
+				inst.Size = data.size
+			elseif inst:IsA("Motor6D") and data.c0 and data.c1 then
+				inst.C0, inst.C1 = data.c0, data.c1
+			elseif inst:IsA("Humanoid") and data.hip then
+				inst.HipHeight = data.hip
+			end
+		end
+	end
+	table.clear(hitboxSaved)
+end
+
+local function shrinkHitbox()
+	local char = player.Character
+	if not char then return end
+	restoreHitbox() -- tránh thu nhỏ chồng lên bản đã thu nhỏ
+	local k = HITBOX_SCALE
+
+	for _, child in ipairs(char:GetChildren()) do
+		if child:IsA("BasePart") then
+			hitboxSaved[child] = { size = child.Size }
+			child.Size = child.Size * k
+		elseif child:IsA("Humanoid") then
+			hitboxSaved[child] = { hip = child.HipHeight }
+			child.HipHeight = child.HipHeight * k
+		end
+	end
+	for _, d in ipairs(char:GetDescendants()) do
+		if d:IsA("Motor6D") and d.Parent and d.Parent.Parent == char then
+			hitboxSaved[d] = { c0 = d.C0, c1 = d.C1 }
+			d.C0, d.C1 = scaleCFrame(d.C0, k), scaleCFrame(d.C1, k)
+		end
+	end
+end
+
+local function setHitbox(on: boolean)
+	state.hitbox = on
+	hitboxBtn.Text = on and "Giảm Hitbox: BẬT" or "Giảm Hitbox: TẮT"
+	hitboxBtn.BackgroundColor3 = on and COLORS.on or COLORS.off
+	if on then shrinkHitbox() else restoreHitbox() end
+end
+connect(hitboxBtn.MouseButton1Click, function() setHitbox(not state.hitbox) end)
+
+connect(normalTpBtn.MouseButton1Click, function()
+	setLooping(false)
+	commitText()
+	for _, t in ipairs(table.clone(state.selected)) do teleportTo(t) end
+end)
+
+connect(loopBtn.MouseButton1Click, function()
+	if state.looping then
+		setLooping(false)
+		return
+	end
+	commitText()
+	if #state.selected > 0 then
+		state.pinTarget = nil
+		updateStatus()
+		setLooping(true)
+	else
+		updateStatus("Chưa chọn mục tiêu!")
+	end
+end)
+
+local function setPosition(pos: string)
+	state.position = pos
+	local behind = pos == "Behind"
+	posButton.Text = "Vị trí: " .. (behind and "SAU LƯNG" or "TRƯỚC MẶT")
+	posButton.BackgroundColor3 = behind and COLORS.behind or COLORS.front
+	saveSettings()
+end
+connect(posButton.MouseButton1Click, function()
+	setPosition(state.position == "Behind" and "Front" or "Behind")
+end)
+
+local function setMulti(on: boolean)
+	state.multi = on
+	multiBtn.Text = on and "TP Multiplayer: BẬT" or "TP Multiplayer: TẮT"
+	multiBtn.BackgroundColor3 = on and COLORS.multiOn or COLORS.neutral
+	main.BackgroundColor3 = on and COLORS.bgMulti or COLORS.bg
+	saveSettings()
+end
+connect(multiBtn.MouseButton1Click, function() setMulti(not state.multi) end)
+
+--------------------------------------------------------------------
+-- LOGIC: ẢNH (ICON / NỀN / NÚT) + SOUND LMB
+--------------------------------------------------------------------
+local boxes: { [string]: TextBox } = {}
+
+local function setBox(key: string, text: string)
+	local b = boxes[key]
+	if b then b.Text = text end
+end
+
+-- Ảnh icon Menu khi ẩn
+local function applyIcon(id: string)
+	state.imageId = id
+	if id ~= "" then
+		openImage.Image = imageUrl(id)
+		openImage.Visible = true
+		openButton.Text = ""
+	else
+		openImage.Image = ""
+		openImage.Visible = false
+		openButton.Text = "MENU"
+	end
+	setBox("icon", id)
+	saveSettings()
+end
+
+-- Ảnh nền menu chính
+local function applyBackground(id: string)
+	state.bgId = id
+	mainBg.Image = if id ~= "" then imageUrl(id) else ""
+	setBox("bg", id)
+	saveSettings()
+end
+
+-- Ảnh trên các nút bấm của menu chính
+local function applyButtons(id: string)
+	state.btnImgId = id
+	for _, img in ipairs(buttonImages) do
+		if id ~= "" then
+			img.Image = imageUrl(id)
+			img.Visible = true
+		else
+			img.Image = ""
+			img.Visible = false
+		end
+	end
+	setBox("btn", id)
+	saveSettings()
+end
+
+local function applySound(id: string)
+	state.soundId = id
+	clickSound.SoundId = if id ~= "" then "rbxassetid://" .. id else ""
+	setBox("sound", id)
+	saveSettings()
+end
+
+-- Tạo 1 mục "nhãn + ô nhập" trong panel 3 chấm
+local function makeField(key: string, labelText: string, placeholder: string, order: number,
+	getId: () -> string, apply: (string) -> (), onApplied: (() -> ())?)
+	local lbl = makeLabel(sub, labelText, order, COLORS.cyan)
+	lbl.TextSize = 11
+	lbl.Size = UDim2.new(1, 0, 0, 28)
+	local box = makeTextBox(sub, placeholder, order + 1)
+	boxes[key] = box
+	connect(box.FocusLost, function()
+		local text = box.Text
+		if text:match("^%s*$") then
+			apply("")
+			return
+		end
+		local id = extractId(text)
+		if id then
+			apply(id)
+			if onApplied then onApplied() end
+		else
+			box.Text = getId()
+			updateStatus("ID/link không hợp lệ")
+		end
+	end)
+end
+
+makeField("icon", "ẢNH ICON MENU (khi ẩn) - ID/link, trống = xóa", "Nhập ID ảnh rồi Enter...", 2,
+	function() return state.imageId end, applyIcon, nil)
+makeField("bg", "ẢNH NỀN MENU CHÍNH - ID/link, trống = xóa", "Nhập ID ảnh rồi Enter...", 4,
+	function() return state.bgId end, applyBackground, nil)
+makeField("btn", "ẢNH NÚT BẤM - ID/link, trống = xóa", "Nhập ID ảnh rồi Enter...", 6,
+	function() return state.btnImgId end, applyButtons, nil)
+makeField("sound", "SOUND KHI BẤM LMB - ID/link, trống = tắt", "Nhập ID/link sound rồi Enter...", 8,
+	function() return state.soundId end, applySound,
+	function()
+		clickSound.TimePosition = 0
+		clickSound:Play() -- nghe thử
+	end)
+
+-- Phát sound mỗi lần bấm chuột trái
+connect(UserInputService.InputBegan, function(input: InputObject)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 and state.soundId ~= "" then
+		clickSound.TimePosition = 0
+		clickSound:Play()
+	end
+end)
+
+--------------------------------------------------------------------
+-- LOGIC: RAGDOLL
+--------------------------------------------------------------------
+local ragdollInstances: { Instance } = {}
+local disabledMotors: { Motor6D } = {}
+
+local function cleanRagdoll()
+	for _, inst in ipairs(ragdollInstances) do
+		if inst.Parent then inst:Destroy() end
+	end
+	table.clear(ragdollInstances)
+	for _, m in ipairs(disabledMotors) do
+		if m.Parent then m.Enabled = true end
+	end
+	table.clear(disabledMotors)
+
+	local humanoid = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		humanoid.PlatformStand = false
+		humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+	end
+end
+
+local function makeRagdoll()
+	local char = player.Character
+	if not char then return end
+	cleanRagdoll()
+
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	local root = getRoot(char)
+	if humanoid then
+		humanoid.PlatformStand = true
+		humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+	end
+	if root then
+		root.CFrame = root.CFrame * CFrame.Angles(math.rad(15), 0, math.rad(15))
+	end
+
+	for _, motor in ipairs(char:GetDescendants()) do
+		if motor:IsA("Motor6D") and motor.Part0 and motor.Part1
+			and motor.Name ~= "RootJoint" and motor.Name ~= "Root" then
+			local a0 = create("Attachment", { CFrame = motor.C0 }, motor.Part0)
+			local a1 = create("Attachment", { CFrame = motor.C1 }, motor.Part1)
+			local socket = create("BallSocketConstraint", {
+				Attachment0 = a0, Attachment1 = a1,
+			}, motor.Part0)
+			table.insert(ragdollInstances, a0)
+			table.insert(ragdollInstances, a1)
+			table.insert(ragdollInstances, socket)
+			motor.Enabled = false
+			table.insert(disabledMotors, motor)
+		end
+	end
+end
+
+local function setRagdoll(on: boolean)
+	state.ragdoll = on
+	ragdollBtn.Text = on and "Ngã Sàn: BẬT" or "Ngã Sàn: TẮT"
+	ragdollBtn.BackgroundColor3 = on and COLORS.on or COLORS.off
+	if on then makeRagdoll() else cleanRagdoll() end
+end
+connect(ragdollBtn.MouseButton1Click, function() setRagdoll(not state.ragdoll) end)
+
+connect(player.CharacterAdded, function()
+	table.clear(ragdollInstances)
+	table.clear(disabledMotors)
+	voidSession.applied = false
+	voidSession.frame = 0
+	state.voidBase = nil
+	table.clear(hitboxSaved)
+	if state.hitbox then
+		task.spawn(function()
+			task.wait(0.5) -- chờ nhân vật mới tải xong rồi thu nhỏ lại
+			if state.hitbox then shrinkHitbox() end
+		end)
+	end
+	if state.ragdoll then
+		task.wait(0.5)
+		makeRagdoll()
+	end
+end)
+
+--------------------------------------------------------------------
+-- LOGIC: PHÍM GHIM NHANH + PHÍM TẮT LOOP
+--------------------------------------------------------------------
+local function getClosestPlayerToCenter(): Player?
+	local camera = workspace.CurrentCamera
+	if not camera then return nil end
+	local center = camera.ViewportSize / 2
+	local best: Player?, bestDist = nil, 250
+	for _, p in ipairs(Players:GetPlayers()) do
+		local root = if p ~= player then getRoot(p.Character) else nil
+		if root then
+			local v, onScreen = camera:WorldToViewportPoint(root.Position)
+			if onScreen then
+				local d = (Vector2.new(v.X, v.Y) - center).Magnitude
+				if d < bestDist then best, bestDist = p, d end
+			end
+		end
+	end
+	return best
+end
+
+local function refreshKeyButtons()
+	local function apply(btn: TextButton, label: string, which: string, key: Enum.KeyCode?)
+		if state.binding == which then
+			btn.Text, btn.BackgroundColor3 = "Ấn phím... (Esc = hủy)", COLORS.keyWait
+		elseif key then
+			btn.Text, btn.BackgroundColor3 = label .. ": " .. key.Name, COLORS.keySet
+		else
+			btn.Text, btn.BackgroundColor3 = label .. ": Chưa cài", COLORS.keyIdle
+		end
+	end
+	apply(keyBtn, "Phím ghim", "pin", state.pinKey)
+	apply(stopKeyBtn, "Phím Loop", "stop", state.stopKey)
+	apply(voidKeyBtn, "Phím Void", "void", state.voidKey)
+end
+
+connect(keyBtn.MouseButton1Click, function()
+	state.binding = "pin"
+	refreshKeyButtons()
+end)
+connect(stopKeyBtn.MouseButton1Click, function()
+	state.binding = "stop"
+	refreshKeyButtons()
+end)
+connect(voidKeyBtn.MouseButton1Click, function()
+	state.binding = "void"
+	refreshKeyButtons()
+end)
+
+connect(UserInputService.InputBegan, function(input: InputObject, processed: boolean)
+	-- Đang chờ gán phím
+	local binding = state.binding
+	if binding then
+		if input.UserInputType == Enum.UserInputType.Keyboard then
+			state.binding = nil
+			if input.KeyCode ~= Enum.KeyCode.Escape then
+				if binding == "pin" then
+					state.pinKey = input.KeyCode
+				elseif binding == "void" then
+					state.voidKey = input.KeyCode
+				else
+					state.stopKey = input.KeyCode
+				end
+				saveSettings()
+			end
+			refreshKeyButtons()
+		end
+		return
+	end
+
+	if processed or input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+
+	-- Phím bật/tắt loop cho danh sách đã chọn (ưu tiên cao nhất)
+	if state.stopKey and input.KeyCode == state.stopKey then
+		if state.looping then
+			setLooping(false)
+			updateStatus("Đã tắt loop (phím tắt)")
+		else
+			commitText()
+			if #state.selected > 0 then
+				state.pinTarget = nil
+				updateStatus()
+				setLooping(true)
+			else
+				updateStatus("Chưa chọn mục tiêu!")
+			end
+		end
+		return
+	end
+
+	-- Phím bật/tắt Void Spam
+	if state.voidKey and input.KeyCode == state.voidKey then
+		setVoidSpam(not state.voidBait)
+		return
+	end
+
+	-- Phím ghim nhanh: không đụng tới danh sách đã chọn hay ô nhập
+	if state.pinKey and input.KeyCode == state.pinKey then
+		if state.looping then
+			setLooping(false)
+			updateStatus("Đã hủy ghim nhanh")
+			return
+		end
+		local target = getClosestPlayerToCenter()
+		if target then
+			state.pinTarget = target
+			updateStatus()
+			setLooping(true)
+		else
+			updateStatus("Không tìm thấy ai trước mặt!")
+		end
+	end
+end)
+
+--------------------------------------------------------------------
+-- AIM: tự xoay camera về phía người chơi gần tâm nhất
+--------------------------------------------------------------------
+local AIM_DEFAULT_SMOOTH = 0.8 -- càng cao càng mượt (chậm); 0 = khóa ngay
+local AIM_DEFAULT_FOV = 150 -- bán kính vòng tầm nhắm (pixel)
+
+local aimCfg = {
+	smooth = savedNumber(saved.aimSmooth, AIM_DEFAULT_SMOOTH, 0, 0.98),
+	fov = savedNumber(saved.aimFov, AIM_DEFAULT_FOV, 30, 600),
+	hold = saved.aimHold ~= false, -- true: chỉ aim khi giữ chuột phải
+	selOnly = saved.aimSelOnly == true, -- true: chỉ aim người đã chọn / ghim
+	part = if saved.aimPart == "Torso" then "Torso" else "Head",
+	wall = saved.aimWall == true, -- true: bỏ qua mục tiêu sau tường
+	team = saved.aimTeam == true, -- true: bỏ qua đồng đội
+	circle = saved.aimCircle ~= false, -- hiện vòng tầm nhắm
+}
+local aimCircle = create("Frame", {
+	BackgroundTransparency = 1,
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Size = UDim2.fromOffset(aimCfg.fov * 2, aimCfg.fov * 2),
+	Visible = false,
+	Active = false,
+}, gui)
+create("UICorner", { CornerRadius = UDim.new(0.5, 0) }, aimCircle)
+create("UIStroke", { Color = COLORS.cyan, Thickness = 1.5, Transparency = 0.2 }, aimCircle)
+
+local function setToggleStyle(btn: TextButton, label: string, on: boolean)
+	btn.Text = label .. (on and ": BẬT" or ": TẮT")
+	btn.BackgroundColor3 = on and COLORS.on or COLORS.off
+end
+
+local function refreshAimButtons()
+	setToggleStyle(aimBtn, "Aim", state.aim)
+	aimModeBtn.Text = aimCfg.hold and "Kích hoạt: GIỮ CHUỘT PHẢI" or "Kích hoạt: LUÔN LUÔN"
+	aimTargetBtn.Text = aimCfg.selOnly and "Mục tiêu: NGƯỜI ĐÃ CHỌN" or "Mục tiêu: GẦN TÂM NHẤT"
+	aimPartBtn.Text = aimCfg.part == "Head" and "Bộ phận: ĐẦU" or "Bộ phận: THÂN"
+	setToggleStyle(aimWallBtn, "Check tường", aimCfg.wall)
+	setToggleStyle(aimTeamBtn, "Bỏ đồng đội", aimCfg.team)
+	setToggleStyle(aimCircleBtn, "Vòng tầm nhắm", aimCfg.circle)
+	aimCircle.Visible = state.aim and aimCfg.circle
+end
+
+local aimParams = RaycastParams.new()
+aimParams.FilterType = Enum.RaycastFilterType.Exclude
+
+local function getAimTarget(cam: Camera, center: Vector2): BasePart?
+	local best: BasePart? = nil
+	local bestDist = aimCfg.fov
+	-- danh sách được phép aim khi bật "NGƯỜI ĐÃ CHỌN": ưu tiên người đang ghim
+	local allowed: { Player }? = nil
+	if aimCfg.selOnly then
+		allowed = if state.pinTarget then { state.pinTarget :: Player } else state.selected
+	end
+	for _, p in ipairs(Players:GetPlayers()) do
+		if p == player then continue end
+		if allowed and not table.find(allowed, p) then continue end
+		if aimCfg.team and p.Team ~= nil and p.Team == player.Team then continue end
+		local char = p.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local head: Instance? = nil
+		if char then
+			if aimCfg.part == "Torso" then
+				head = char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso") or char:FindFirstChild("HumanoidRootPart")
+			else
+				head = char:FindFirstChild("Head")
+			end
+		end
+		if not (hum and head and head:IsA("BasePart")) or hum.Health <= 0 then continue end
+
+		local v, onScreen = cam:WorldToViewportPoint(head.Position)
+		if not onScreen then continue end
+		local d = (Vector2.new(v.X, v.Y) - center).Magnitude
+		if d >= bestDist then continue end
+
+		if aimCfg.wall then
+			local ignore: { Instance } = { char }
+			if player.Character then table.insert(ignore, player.Character) end
+			aimParams.FilterDescendantsInstances = ignore
+			local origin = cam.CFrame.Position
+			if workspace:Raycast(origin, head.Position - origin, aimParams) then continue end
+		end
+		best, bestDist = head, d
+	end
+	return best
+end
+
+local function aimStep(dt: number)
+	local cam = workspace.CurrentCamera
+	if not cam then return end
+	local mouse = UserInputService:GetMouseLocation() -- đã gồm GuiInset
+	local inset = GuiService:GetGuiInset()
+	aimCircle.Position = UDim2.fromOffset(mouse.X - inset.X, mouse.Y - inset.Y)
+	aimCircle.Size = UDim2.fromOffset(aimCfg.fov * 2, aimCfg.fov * 2)
+
+	if aimCfg.hold and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then return end
+	local target = getAimTarget(cam, mouse)
+	if not target then return end
+	-- độ mượt không phụ thuộc FPS
+	local alpha = 1 - aimCfg.smooth ^ (dt * 60)
+	cam.CFrame = cam.CFrame:Lerp(CFrame.lookAt(cam.CFrame.Position, target.Position), alpha)
+end
+
+local function setAim(on: boolean)
+	state.aim = on
+	pcall(function() RunService:UnbindFromRenderStep("OmniTPAim") end)
+	if on then
+		RunService:BindToRenderStep("OmniTPAim", Enum.RenderPriority.Camera.Value + 1, aimStep)
+	end
+	refreshAimButtons()
+end
+
+local setAimSmooth = createSlider(sub, 28, {
+	min = 0, max = 0.98, step = 0.01, default = aimCfg.smooth,
+	color = COLORS.green,
+	format = function(v)
+		if v <= 0 then return "Độ mượt Aim: 0% (KHÓA NGAY)", COLORS.pink end
+		return string.format("Độ mượt Aim: %d%%", math.floor(v * 100 + 0.5)), COLORS.green
+	end,
+	onChange = function(v) aimCfg.smooth = v; saveSettings() end,
+})
+
+local setAimFov = createSlider(sub, 29, {
+	min = 30, max = 600, step = 5, default = aimCfg.fov,
+	color = COLORS.cyan, withBox = true,
+	format = function(v) return "Tầm nhắm: " .. v end,
+	onChange = function(v) aimCfg.fov = v; saveSettings() end,
+})
+
+local function resetAimConfig()
+	setAim(false)
+	aimCfg.hold, aimCfg.wall, aimCfg.team, aimCfg.circle = true, false, false, true
+	aimCfg.selOnly, aimCfg.part = false, "Head"
+	setAimSmooth(AIM_DEFAULT_SMOOTH)
+	setAimFov(AIM_DEFAULT_FOV)
+	refreshAimButtons()
+end
+
+connect(aimBtn.MouseButton1Click, function() setAim(not state.aim) end)
+connect(aimModeBtn.MouseButton1Click, function()
+	aimCfg.hold = not aimCfg.hold
+	refreshAimButtons(); saveSettings()
+end)
+connect(aimTargetBtn.MouseButton1Click, function()
+	aimCfg.selOnly = not aimCfg.selOnly
+	refreshAimButtons(); saveSettings()
+end)
+connect(aimPartBtn.MouseButton1Click, function()
+	aimCfg.part = if aimCfg.part == "Head" then "Torso" else "Head"
+	refreshAimButtons(); saveSettings()
+end)
+connect(aimWallBtn.MouseButton1Click, function()
+	aimCfg.wall = not aimCfg.wall
+	refreshAimButtons(); saveSettings()
+end)
+connect(aimTeamBtn.MouseButton1Click, function()
+	aimCfg.team = not aimCfg.team
+	refreshAimButtons(); saveSettings()
+end)
+connect(aimCircleBtn.MouseButton1Click, function()
+	aimCfg.circle = not aimCfg.circle
+	refreshAimButtons(); saveSettings()
+end)
+refreshAimButtons()
+
+--------------------------------------------------------------------
+-- AUTO EXECUTE (queue_on_teleport)
+--------------------------------------------------------------------
+local AUTOEXEC_CANDIDATES = {
+	SCRIPT_FILE, "OmniTPMenu.lua", "OmniTPMenu.txt", "OmniTPMenu_v7.lua", "OmniTPMenu_v7.txt",
+}
+
+local autoExecOn = saved.autoExec ~= false
+local autoExecSource: string = if type(saved.autoExecSource) == "string" then saved.autoExecSource else SCRIPT_URL
+local autoExecQueuedCode: string? = nil
+local autoExecError = ""
+
+local queueFn: any = fileEnv.queue_on_teleport
+	or (fileEnv.syn and fileEnv.syn.queue_on_teleport)
+	or (fileEnv.fluxus and fileEnv.fluxus.queue_on_teleport)
+
+local autoExecBox = makeTextBox(sub, "Tên file hoặc link script (Auto Execute)", 16)
+autoExecBox.Text = autoExecSource
+
+-- Chuỗi Lua an toàn (không dùng %q để chạy được trên mọi executor)
+local function luaStr(str: string): string
+	local out = str:gsub("\\", "\\\\")
+	out = out:gsub('"', '\\"')
+	out = out:gsub("\n", "\\n")
+	return '"' .. out .. '"'
+end
+
+local function fileExists(name: string): boolean
+	local isfile: any = fileEnv.isfile
+	if not isfile then return false end
+	local ok, res = pcall(isfile, name)
+	return ok and res == true
+end
+
+-- Quét workspace (gốc + thư mục con 1 cấp) tìm file có chứa chính script này
+local autoExecFound: string? = nil
+local function scanForScriptFile(): string?
+	local listfiles: any, readfile: any = fileEnv.listfiles, fileEnv.readfile
+	if not (listfiles and readfile) then return nil end
+	local function check(path: string): boolean
+		local low = path:lower()
+		if not (low:match("%.lua$") or low:match("%.txt$") or low:match("%.luau$")) then return false end
+		local ok, content = pcall(readfile, path)
+		return ok and type(content) == "string" and content:find("OmniTPMenu_Destroy", 1, true) ~= nil
+			and content:find("OMNI TP MENU", 1, true) ~= nil
+	end
+	local okRoot, root = pcall(listfiles, "")
+	if not okRoot or type(root) ~= "table" then return nil end
+	local isfolder: any = fileEnv.isfolder
+	for _, p in ipairs(root) do
+		if isfolder and isfolder(p) then
+			local okSub, subList = pcall(listfiles, p)
+			if okSub and type(subList) == "table" then
+				for _, q in ipairs(subList) do
+					if check(q) then return q end
+				end
+			end
+		elseif check(p) then
+			return p
+		end
+	end
+	return nil
+end
+
+-- Trả về ("url" | "file", giá trị) hoặc nil + lý do
+local function resolveSource(): (string?, string)
+	local src = autoExecSource:gsub("^%s+", ""):gsub("%s+$", "")
+	if src ~= "" then
+		if src:lower():match("^https?://") then return "url", src end
+		if fileExists(src) then return "file", src end
+		return nil, "Không thấy file: " .. src
+	end
+	for _, name in ipairs(AUTOEXEC_CANDIDATES) do
+		if name ~= "" and fileExists(name) then return "file", name end
+	end
+	if not (autoExecFound and fileExists(autoExecFound)) then
+		autoExecFound = scanForScriptFile()
+	end
+	if autoExecFound then return "file", autoExecFound end
+	return nil, "Thiếu file! Chạy bản _install"
+end
+
+-- Code chạy ở server mới. Nếu bạn TẮT Auto Execute thì file cài đặt ghi autoExec=false
+-- và đoạn này tự dừng. Mọi bước đều có pcall + warn để biết lỗi nằm ở đâu.
+local function buildLoader(kind: string, value: string): string
+	local fetch = if kind == "url"
+		then "game:HttpGet(" .. luaStr(value) .. ")"
+		else "readfile(" .. luaStr(value) .. ")"
+	local lines = {
+		"if not game:IsLoaded() then game.Loaded:Wait() end",
+		"repeat task.wait() until game:GetService('Players').LocalPlayer",
+		"local okS, d = pcall(function() return game:GetService('HttpService'):JSONDecode(readfile(" .. luaStr(SAVE_FILE) .. ")) end)",
+		"if okS and type(d) == 'table' and d.autoExec == false then return end",
+		"local okF, src = pcall(function() return " .. fetch .. " end)",
+		"if not okF then warn('[OmniTPMenu] AutoExec: khong lay duoc script: ' .. tostring(src)) return end",
+		"local fn, err = loadstring(src)",
+		"if not fn then warn('[OmniTPMenu] AutoExec: loi cu phap: ' .. tostring(err)) return end",
+		"local okR, runErr = pcall(fn)",
+		"if not okR then warn('[OmniTPMenu] AutoExec: loi khi chay: ' .. tostring(runErr)) end",
+	}
+	return table.concat(lines, "\n")
+end
+
+-- "ok" | "noqueue" | "nosource" | "error"
+local function autoExecStatus(): string
+	if not queueFn then return "noqueue" end
+	if autoExecError ~= "" then return "error" end
+	local kind, value = resolveSource()
+	if not kind then
+		autoExecBox.PlaceholderText = value
+		return "nosource"
+	end
+	autoExecBox.PlaceholderText = "Tên file hoặc link script (Auto Execute)"
+	return "ok"
+end
+
+local function refreshAutoExecButton()
+	if not autoExecOn then
+		autoExecBtn.Text = "Auto Execute: TẮT"
+		autoExecBtn.BackgroundColor3 = COLORS.off
+		return
+	end
+	local st = autoExecStatus()
+	if st == "ok" then
+		autoExecBtn.Text = "Auto Execute: BẬT"
+		autoExecBtn.BackgroundColor3 = COLORS.on
+	elseif st == "nosource" then
+		autoExecBtn.Text = "Auto Execute: THIẾU FILE"
+		autoExecBtn.BackgroundColor3 = COLORS.keyWait
+	elseif st == "error" then
+		autoExecBtn.Text = "Auto Execute: LỖI"
+		autoExecBtn.BackgroundColor3 = COLORS.danger
+		autoExecBox.PlaceholderText = autoExecError
+	else
+		autoExecBtn.Text = "Auto Execute: KHÔNG HỖ TRỢ"
+		autoExecBtn.BackgroundColor3 = COLORS.keyWait
+	end
+end
+
+local function queueAutoExec()
+	autoExecError = ""
+	if not autoExecOn or not queueFn then return end
+	local kind, value = resolveSource()
+	if not kind then return end
+	local code = buildLoader(kind, value)
+	if code == autoExecQueuedCode then return end -- cùng nguồn thì chỉ đưa vào hàng đợi 1 lần
+	local ok, err = pcall(queueFn, code)
+	if ok then
+		autoExecQueuedCode = code
+	else
+		autoExecError = "queue_on_teleport lỗi: " .. tostring(err)
+	end
+end
+
+connect(autoExecBtn.MouseButton1Click, function()
+	autoExecOn = not autoExecOn
+	queueAutoExec()
+	refreshAutoExecButton()
+	saveSettings()
+end)
+
+connect(autoExecBox.FocusLost, function()
+	autoExecSource = autoExecBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+	autoExecBox.Text = autoExecSource
+	queueAutoExec()
+	refreshAutoExecButton()
+	saveSettings()
+end)
+
+queueAutoExec()
+refreshAutoExecButton()
+
+--------------------------------------------------------------------
+-- MỞ / THU NHỎ / RESET / XÓA
+--------------------------------------------------------------------
+connect(optionsBtn.MouseButton1Click, function()
+	syncPanels()
+	sub.Visible = not sub.Visible
+end)
+
+connect(minimizeBtn.MouseButton1Click, function()
+	setDropdownOpen(false)
+	main.Visible, sub.Visible, selPanel.Visible = false, false, false
+	mainBg.Visible = false
+	voidPanel.Visible = false
+	openButton.Position = UDim2.new(
+		main.Position.X.Scale, main.Position.X.Offset,
+		main.Position.Y.Scale, main.Position.Y.Offset
+	)
+	openButton.Visible = true
+end)
+
+connect(openButton.MouseButton1Click, function()
+	if openWasDragged() then return end -- vừa kéo thì không mở
+	openButton.Visible = false
+	main.Position = openButton.Position
+	main.Visible = true
+	mainBg.Visible = true
+	selPanel.Visible = state.selVisible
+	syncPanels()
+	saveSettings()
+end)
+
+connect(resetBtn.MouseButton1Click, function()
+	setLooping(false)
+	table.clear(state.selected)
+	targetBox.Text = ""
+	refreshSelected()
+	setDelay(DEFAULT_DELAY)
+	setDistance(DEFAULT_DISTANCE)
+	setPosition("Behind")
+	setMulti(false)
+	state.pinKey, state.stopKey, state.voidKey, state.binding = nil, nil, nil, nil
+	refreshKeyButtons()
+	setRagdoll(false)
+	setVoidSpam(false)
+	resetVoidConfig()
+	setSpectate(false)
+	setHitbox(false)
+	resetAimConfig()
+	applyIcon("")
+	applyBackground("")
+	applyButtons("")
+	applySound("")
+	setSelVisible(true)
+	saveSettings()
+end)
+
+-- Đặt lại vị trí menu về mặc định (không đụng tới các cài đặt khác)
+local function resetMenuPosition()
+	main.Position = DEFAULT_MENU_POS
+	openButton.Position = DEFAULT_MENU_POS
+	syncPanels()
+	voidPlaced = false -- bảng Void Spam sẽ tự bám lại cạnh menu
+	if voidPanel.Visible then
+		openVoidPanel()
+	end
+	saveSettings()
+end
+
+connect(resetPosBtn.MouseButton1Click, resetMenuPosition)
+
+-- Phím tắt dự phòng khi menu kẹt ngoài màn hình: nhấn HOME
+connect(UserInputService.InputBegan, function(input: InputObject, processed: boolean)
+	if processed then return end
+	if input.KeyCode == Enum.KeyCode.Home then
+		if not main.Visible then
+			openButton.Visible = false
+			main.Visible = true
+			mainBg.Visible = true
+			selPanel.Visible = state.selVisible
+			syncPanels()
+		end
+		resetMenuPosition()
+	end
+end)
+
+local function destroyMenu()
+	state.looping = false
+	setVoidSpam(false) -- đưa nhân vật về vị trí thật + gỡ BindToRenderStep trước khi xóa menu
+	setSpectate(false) -- trả camera về nhân vật của mình; dừng specThread
+	setHitbox(false) -- trả kích thước nhân vật về bình thường
+	setAim(false) -- gỡ BindToRenderStep của Aim
+	cleanRagdoll()
+	for _, c in ipairs(connections) do c:Disconnect() end
+	table.clear(connections)
+	gui:Destroy()
+end
+
+connect(clearBtn.MouseButton1Click, destroyMenu)
+do
+	local g: any = _G
+	g.OmniTPMenu_Destroy = destroyMenu -- để bản chạy sau gỡ bản này
+end
+
+--------------------------------------------------------------------
+-- GHI CÀI ĐẶT RA FILE
+--------------------------------------------------------------------
+local saveQueued = false
+saveSettings = function()
+	if not settingsReady or saveQueued then return end
+	saveQueued = true
+	task.delay(0.4, function()
+		saveQueued = false
+		if not gui.Parent then return end
+		local p = main.Position
+		local data = {
+			delay = state.delay,
+			distance = state.distance,
+			position = state.position,
+			multi = state.multi,
+			pinKey = if state.pinKey then state.pinKey.Name else nil,
+			stopKey = if state.stopKey then state.stopKey.Name else nil,
+			imageId = state.imageId,
+			bgId = state.bgId,
+			btnImgId = state.btnImgId,
+			soundId = state.soundId,
+			selVisible = state.selVisible,
+			aimSmooth = aimCfg.smooth,
+			aimFov = aimCfg.fov,
+			aimHold = aimCfg.hold,
+			autoExec = autoExecOn,
+			autoExecSource = autoExecSource,
+			aimSelOnly = aimCfg.selOnly,
+			aimPart = aimCfg.part,
+			aimWall = aimCfg.wall,
+			aimTeam = aimCfg.team,
+			aimCircle = aimCfg.circle,
+			voidKey = if state.voidKey then state.voidKey.Name else nil,
+			voidCfg = table.clone(voidCfg),
+			voidPos = if voidPlaced then {
+				voidPanel.Position.X.Scale, voidPanel.Position.X.Offset,
+				voidPanel.Position.Y.Scale, voidPanel.Position.Y.Offset,
+			} else nil,
+			pos = { p.X.Scale, p.X.Offset, p.Y.Scale, p.Y.Offset },
+		}
+		local g: any = _G
+		g.OmniTPSettings = data -- dự phòng trong phiên hiện tại
+		local writefile: any = fileEnv.writefile
+		if writefile then
+			pcall(function()
+				writefile(SAVE_FILE, HttpService:JSONEncode(data))
+			end)
+		end
+	end)
+end
+
+--------------------------------------------------------------------
+-- ÁP DỤNG CÀI ĐẶT ĐÃ LƯU
+--------------------------------------------------------------------
+do
+	local pos = saved.pos
+	if type(pos) == "table" and #pos == 4 then
+		local a, b, c, d = pos[1], pos[2], pos[3], pos[4]
+		if type(a) == "number" and type(b) == "number" and type(c) == "number" and type(d) == "number" then
+			main.Position = UDim2.new(a, b, c, d)
+			syncPanels()
+		end
+	end
+
+	setPosition(if saved.position == "Front" then "Front" else "Behind")
+	setMulti(saved.multi == true)
+	state.pinKey = keyFromName(saved.pinKey)
+	state.stopKey = keyFromName(saved.stopKey)
+	state.voidKey = keyFromName(saved.voidKey)
+
+	local vpos = saved.voidPos
+	if type(vpos) == "table" and #vpos == 4 then
+		local a, b, c, d = vpos[1], vpos[2], vpos[3], vpos[4]
+		if type(a) == "number" and type(b) == "number" and type(c) == "number" and type(d) == "number" then
+			voidPanel.Position = UDim2.new(a, b, c, d)
+			voidPlaced = true
+		end
+	end
+
+	if type(saved.imageId) == "string" and saved.imageId ~= "" then applyIcon(saved.imageId) end
+	if type(saved.bgId) == "string" and saved.bgId ~= "" then applyBackground(saved.bgId) end
+	if type(saved.btnImgId) == "string" and saved.btnImgId ~= "" then applyButtons(saved.btnImgId) end
+	if type(saved.soundId) == "string" and saved.soundId ~= "" then applySound(saved.soundId) end
+	setSelVisible(saved.selVisible ~= false)
+end
+
+refreshSelected()
+refreshKeyButtons()
+settingsReady = true
+
+-- Nếu vị trí đã lưu làm menu kẹt ngoài màn hình thì tự đặt lại
+task.defer(function()
+	task.wait(0.2)
+	if not gui.Parent then return end
+	local vp = gui.AbsoluteSize
+	local ap = main.AbsolutePosition
+	if ap.X < 0 or ap.Y < 60 or ap.X > vp.X - 80 or ap.Y > vp.Y - 60 then
+		resetMenuPosition()
+	end
+end)
+
+]==]
+local okW, errW = pcall(function() writefile("OmniTPMenu.lua", SRC) end)
+if not okW then warn("[OmniTPMenu] Khong luu duoc file (executor khong ho tro writefile?): " .. tostring(errW)) end
+local fn, errL = loadstring(SRC)
+if not fn then warn("[OmniTPMenu] Loi cu phap: " .. tostring(errL)) return end
+fn()
